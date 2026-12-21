@@ -19,12 +19,14 @@
 //
 //   mcp.enabled              OFF: refuse MCP connections and statements (kill switch).
 //   mcp.read_only            ON (default): only read statements, by sql_command, plus
-//                            SELECT without INTO OUTFILE/DUMPFILE or row locks, session
-//                            SET, and CALL into the mysql_mcp tool pack; no table writes.
-//   mcp.deny_system_schemas  ON (default): no table access in mysql and sys.
+//                            SELECT without server-file reads, INTO OUTFILE/DUMPFILE or row
+//                            locks, session SET, and CALL into the mysql_mcp tool pack.
+//   mcp.deny_system_schemas  ON (default): no table access in mysql, sys, or Performance
+//                            Schema statement/transaction/stage history.
 //   mcp.allowed_schemas      Comma-separated schemas MCP sessions may read; empty: all.
-//   mcp.max_execution_time_ms  Time limit for their SELECTs (session max_execution_time,
-//                            set at connect), which they cannot raise; 0: none.
+//   mcp.max_execution_time_ms  Time limit for their statements (session max_execution_time
+//                            for SELECT, and a watchdog for every statement class), which
+//                            they cannot raise; 0: none.
 //   mcp.log_denials          ON (default): refusals go to the error log, 10 a minute.
 //
 // Denials fail with ER_OPTION_PREVENTS_STATEMENT ("... running with the mcp.read_only
@@ -40,9 +42,11 @@
 #include <mysql/components/services/dynamic_privilege.h>
 #include <mysql/components/services/log_builtins.h>
 #include <mysql/components/services/mysql_current_thread_reader.h>
+#include <mysql/components/services/mysql_command_services.h>
 #include <mysql/components/services/mysql_runtime_error_service.h>
 #include <mysql/components/services/mysql_string.h>
 #include <mysql/components/services/mysql_system_variable.h>
+#include <mysql/components/services/mysql_thd_attributes.h>
 #include <mysql/components/services/mysql_thd_store_service.h>
 #include <mysql/components/services/pfs_plugin_table_service.h>
 #include <mysql/components/services/reference_caching.h>
@@ -65,12 +69,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <new>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "mcp_guard_policy.h"
@@ -83,7 +91,13 @@ REQUIRES_SERVICE_PLACEHOLDER(global_grants_check);
 // instead, and so does component_mcp, which requires the guard.
 REQUIRES_SERVICE_PLACEHOLDER(reference_caching_channel);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_current_thread_reader);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_command_factory);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_command_options);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_command_query);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_command_error_info);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_command_thread);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_security_context);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_attributes);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_store);
 REQUIRES_SERVICE_PLACEHOLDER(component_sys_variable_register);
 REQUIRES_SERVICE_PLACEHOLDER(component_sys_variable_unregister);
@@ -226,7 +240,7 @@ const BoolVar kBoolVars[kBoolVarCount] = {
     {"enabled", "Allow mysql-mcp-server (MCP_USER) sessions; OFF refuses them all",
      &opt_enabled, true},
     {"read_only", "MCP sessions may only read, whatever their grants", &opt_read_only, true},
-    {"deny_system_schemas", "MCP sessions may not access tables in mysql and sys",
+    {"deny_system_schemas", "MCP sessions may not access mysql, sys, or PFS statement history",
      &opt_deny_system_schemas, true},
     {"log_denials", "Write refused MCP statements to the error log (at most 10 a minute)",
      &opt_log_denials, true},
@@ -320,8 +334,7 @@ bool register_sysvars() {
   if (mysql_service_component_sys_variable_register->register_variable(
           "mcp", "max_execution_time_ms",
           PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
-          "Time limit in milliseconds for SELECT statements of MCP sessions, which they cannot "
-          "raise; 0: none",
+          "Time limit in milliseconds for statements of MCP sessions, which they cannot raise; 0: none",
           nullptr, nullptr, &time_arg, &opt_max_execution_time_ms))
     return true;
   time_registered = true;
@@ -365,6 +378,123 @@ SHOW_VAR status_vars[] = {
     {nullptr, nullptr, SHOW_LONGLONG, SHOW_SCOPE_GLOBAL}};
 bool status_registered = false;
 
+// MySQL's max_execution_time covers only top-level read-only SELECT statements. Watch every
+// top-level MCP statement so the same floor also stops DO, stored-program calls and lock waits.
+class StatementWatchdog {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  void start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopping_ = false;
+    thread_ = std::thread([this] { run(); });
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!thread_.joinable()) return;
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
+  }
+
+  uint64_t add(unsigned long long connection_id, const std::string &account,
+               unsigned long timeout_ms) {
+    const size_t at = account.rfind('@');
+    if (connection_id == 0 || timeout_ms == 0 || at == std::string::npos) return 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t ticket = next_++;
+    entries_[ticket] = {Clock::now() + std::chrono::milliseconds(timeout_ms), connection_id,
+                        account.substr(0, at), account.substr(at + 1)};
+    cv_.notify_all();
+    return ticket;
+  }
+
+  void remove(uint64_t ticket) {
+    if (ticket == 0) return;
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] {
+      auto it = entries_.find(ticket);
+      return it == entries_.end() || !it->second.busy;
+    });
+    entries_.erase(ticket);
+  }
+
+ private:
+  static constexpr std::chrono::seconds kRekill{5}, kRetry{1};
+
+  struct Entry {
+    Clock::time_point next;
+    unsigned long long connection_id;
+    std::string user, host;
+    bool busy = false;
+  };
+
+  void run() {
+    mysql_service_mysql_command_thread->init();
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+      auto next = Clock::time_point::max();
+      for (const auto &[ticket, e] : entries_)
+        if (!e.busy && e.next < next) next = e.next;
+      if (next == Clock::time_point::max())
+        cv_.wait(lock);
+      else
+        cv_.wait_until(lock, next);
+      if (stopping_) break;
+      std::vector<std::pair<uint64_t, Entry>> due;
+      const auto now = Clock::now();
+      for (auto &[ticket, e] : entries_)
+        if (!e.busy && e.next <= now) {
+          e.busy = true;
+          due.emplace_back(ticket, e);
+        }
+      if (due.empty()) continue;
+      lock.unlock();
+      std::vector<std::pair<uint64_t, bool>> results;
+      for (const auto &[ticket, e] : due) results.emplace_back(ticket, kill_query(e));
+      lock.lock();
+      for (const auto &[ticket, sent] : results)
+        if (auto it = entries_.find(ticket); it != entries_.end()) {
+          it->second.busy = false;
+          it->second.next = Clock::now() + (sent ? kRekill : kRetry);
+        }
+      cv_.notify_all();
+    }
+    lock.unlock();
+    mysql_service_mysql_command_thread->end();
+  }
+
+  static bool kill_query(const Entry &e) {
+    MYSQL_H h = nullptr;
+    if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return false;
+    if (mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_PROTOCOL, "local") ||
+        mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_USER_NAME, e.user.c_str()) ||
+        mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_HOST_NAME, e.host.c_str()) ||
+        mysql_service_mysql_command_factory->connect(h)) {
+      mysql_service_mysql_command_factory->close(h);
+      return false;
+    }
+    const std::string sql = "KILL QUERY " + std::to_string(e.connection_id);
+    const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
+    unsigned int err = 0;
+    if (!sent) mysql_service_mysql_command_error_info->sql_errno(h, &err);
+    mysql_service_mysql_command_factory->close(h);
+    return sent || err == 1094;  // ER_NO_SUCH_THREAD: the statement already finished
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::map<uint64_t, Entry> entries_;
+  uint64_t next_ = 1;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+StatementWatchdog statement_watchdog;
+
 // ----- MCP session marker (per THD) ---------------------------------------------------
 
 // Per-session state of an MCP session, in a THD slot (null for other sessions).
@@ -377,6 +507,7 @@ struct SessionState {
   unsigned long long call_seq = 0;  // performance_schema.mcp_tool_calls row of the current call
   std::string call_tool, call_req;  // its tool and request id
   bool in_call_statement = false;   // a labeled top-level statement is running
+  uint64_t watch_ticket = 0;        // statement watchdog registration, or 0
   std::chrono::steady_clock::time_point statement_start;
 };
 
@@ -392,6 +523,7 @@ SessionState *const kNotMcp = &not_mcp_marker;
 // Frees an MCP session's state (the only allocated kind) and uncounts it.
 void drop_state(SessionState *state) {
   if (state == nullptr || state == kNotMcp) return;
+  statement_watchdog.remove(state->watch_ticket);
   delete state;
   --sessions_connected;
 }
@@ -682,6 +814,19 @@ std::string session_account(MYSQL_THD thd) {
   return out;
 }
 
+bool session_schema(MYSQL_THD thd, std::string *schema) {
+  my_h_string value = nullptr;
+  if (mysql_service_mysql_thd_attributes->get(thd, "schema", &value) || value == nullptr)
+    return false;
+  char buffer[321] = {0};
+  const bool failed = mysql_service_mysql_string_converter->convert_to_buffer(
+      value, buffer, sizeof(buffer) - 1, "utf8mb4");
+  mysql_service_mysql_string_factory->destroy(value);
+  if (failed) return false;
+  schema->assign(buffer);
+  return true;
+}
+
 // Emits a refusal as an audit message (MYSQL_AUDIT_MESSAGE_INTERNAL, component
 // "mcp_guard", producer "component_mcp_guard"), for audit log consumers.
 void audit_denial(const char *option, unsigned long long connection_id, const SessionState *state,
@@ -948,6 +1093,8 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
                 "statement refused: session state unavailable");
   if (state == nullptr) return false;
   if (data->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
+    statement_watchdog.remove(state->watch_ticket);
+    state->watch_ticket = 0;
     track_statement_end(state, data->status);  // performance_schema.mcp_tool_calls
     return false;
   }
@@ -971,6 +1118,12 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     const char *why = mcp_guard::read_only_violation(cmd, query, len);
     if (why != nullptr) return refuse(why);
   }
+  if (opt_deny_system_schemas) {
+    std::string schema;
+    const bool schema_known = session_schema(thd, &schema);
+    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known))
+      return refuse("mcp.deny_system_schemas");
+  }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
   if (opt_deny_system_schemas || current_allowed_schemas()->restrict) {
@@ -980,6 +1133,9 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   }
   const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms);
   if (why != nullptr) return refuse(why);
+  if (data->event_subclass == EVENT_TRACKING_QUERY_START)
+    state->watch_ticket =
+        statement_watchdog.add(data->connection_id, state->account, opt_max_execution_time_ms);
   return false;
 }
 
@@ -1016,7 +1172,7 @@ bool Event_tracking_table_access_implementation::callback(
   policy.restrict_schemas = allowed->restrict;
   policy.allowed_schemas = &allowed->names;
   policy.case_insensitive_names = case_insensitive_names;
-  const char *why = mcp_guard::table_violation(policy, db, write);
+  const char *why = mcp_guard::table_violation(policy, db, table, write);
   if (why != nullptr) return refuse(why);
   return false;
 }
@@ -1044,8 +1200,10 @@ mysql_service_status_t mcp_guard_deinit() {
   if (session_slot != nullptr) {
     if (mysql_service_mysql_thd_store->unregister_slot(session_slot))
       failed = true;
-    else
+    else {
       session_slot = nullptr;
+      statement_watchdog.stop();
+    }
   }
   if (unregister_privileges()) failed = true;
   if (max_execution_time_name != nullptr) {
@@ -1077,6 +1235,7 @@ mysql_service_status_t mcp_guard_init() {
     return 1;
   }
   read_lower_case_table_names();
+  statement_watchdog.start();
   return 0;
 }
 
@@ -1102,8 +1261,12 @@ PROVIDES_SERVICE_EVENT_TRACKING_COMMAND(mcp_guard),
 BEGIN_COMPONENT_REQUIRES(mcp_guard)
 REQUIRES_SERVICE(dynamic_privilege_register), REQUIRES_SERVICE(global_grants_check),
     REQUIRES_SERVICE(reference_caching_channel),
-    REQUIRES_SERVICE(mysql_current_thread_reader), REQUIRES_SERVICE(mysql_thd_security_context),
-    REQUIRES_SERVICE(mysql_thd_store), REQUIRES_SERVICE(component_sys_variable_register),
+    REQUIRES_SERVICE(mysql_current_thread_reader), REQUIRES_SERVICE(mysql_command_factory),
+    REQUIRES_SERVICE(mysql_command_options), REQUIRES_SERVICE(mysql_command_query),
+    REQUIRES_SERVICE(mysql_command_error_info), REQUIRES_SERVICE(mysql_command_thread),
+    REQUIRES_SERVICE(mysql_thd_security_context), REQUIRES_SERVICE(mysql_thd_attributes),
+    REQUIRES_SERVICE(mysql_thd_store),
+    REQUIRES_SERVICE(component_sys_variable_register),
     REQUIRES_SERVICE(component_sys_variable_unregister),
     REQUIRES_SERVICE(status_variable_registration), REQUIRES_SERVICE(mysql_runtime_error),
     REQUIRES_SERVICE(mysql_system_variable_update_integer),

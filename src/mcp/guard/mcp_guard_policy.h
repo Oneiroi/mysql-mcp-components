@@ -13,9 +13,10 @@
 // unit-tested on their own (src/mcp/guard/test_mcp_guard_policy.cc).
 //
 // Statements are classified by the server's sql_command name (event_tracking_query),
-// which is exact. Three cases need the statement text as well: SELECT ... INTO
-// OUTFILE/DUMPFILE and locking reads (still sql_command "select"), SET GLOBAL/PERSIST
-// (still "set_option"), and CALL, which is allowed only into the mysql_mcp tool pack.
+// which is exact. Four cases need the statement text as well: file-reading expressions,
+// SELECT ... INTO OUTFILE/DUMPFILE and locking reads (still sql_command "select"), SET
+// GLOBAL/PERSIST (still "set_option"), and CALL, which is allowed only into the mysql_mcp
+// tool pack.
 // The text is tokenized the way the server reads it: string literals and comments are
 // skipped, but the body of an executable comment (/*! ... */) is code.
 
@@ -47,8 +48,10 @@ inline bool is_word_char(char c) {
 // skipped. The body of an executable comment (/*!NNNNN ... */) is tokenized as code.
 // backslash_escapes: whether \ escapes the next character in a quoted string, which
 // depends on the session's sql_mode (NO_BACKSLASH_ESCAPES) and which the scanner cannot
-// see; callers scan both ways (see read_only_violation).
-inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escapes = true) {
+// see; callers scan both ways (see read_only_violation). ansi_quotes selects "..." as
+// quoted identifiers instead of strings for callers that also scan that SQL mode.
+inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escapes = true,
+                                   bool ansi_quotes = false) {
   std::vector<Token> out;
   size_t i = 0;
   bool in_exec_comment = false;
@@ -82,7 +85,7 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       while (i < n && s[i] != '\n') ++i;
       continue;
     }
-    if (c == '\'' || c == '"') {
+    if (c == '\'' || (c == '"' && !ansi_quotes)) {
       const char q = c;
       ++i;
       while (i < n) {
@@ -99,14 +102,15 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       }
       continue;
     }
-    if (c == '`') {
+    if (c == '`' || (c == '"' && ansi_quotes)) {
+      const char q = c;
       std::string ident;
       ++i;
       while (i < n) {
-        if (s[i] == '`' && i + 1 < n && s[i + 1] == '`') {
-          ident.push_back('`');
+        if (s[i] == q && i + 1 < n && s[i + 1] == q) {
+          ident.push_back(q);
           i += 2;
-        } else if (s[i] == '`') {
+        } else if (s[i] == q) {
           ++i;
           break;
         } else {
@@ -144,9 +148,12 @@ inline bool ieq(std::string_view a, std::string_view b) {
   return true;
 }
 
-// A SELECT that writes a file or takes row locks.
-inline bool select_writes_or_locks(const std::vector<Token> &t) {
+// An expression that reads a server file, or a SELECT that writes a file or takes row locks.
+inline bool reads_file_writes_or_locks(const std::vector<Token> &t) {
   for (size_t i = 0; i < t.size(); ++i) {
+    if (word_is(t, i, "LOAD_FILE") && i + 1 < t.size() && t[i + 1].kind == Token::kPunct &&
+        t[i + 1].text == "(")
+      return true;
     if (word_is(t, i, "INTO") && (word_is(t, i + 1, "OUTFILE") || word_is(t, i + 1, "DUMPFILE")))
       return true;
     if (word_is(t, i, "FOR") && (word_is(t, i + 1, "UPDATE") || word_is(t, i + 1, "SHARE")))
@@ -229,10 +236,12 @@ inline bool hides_table_reads(std::string_view cmd, const char *query, size_t le
 // allowed only if both readings agree it targets mysql_mcp.
 inline const char *read_only_violation(std::string_view cmd, const char *query, size_t len) {
   if (!read_only_command(cmd)) return "mcp.read_only";
-  if (cmd != "select" && cmd != "set_option" && cmd != "call") return nullptr;
+  if (cmd != "select" && cmd != "set_option" && cmd != "do" && cmd != "call" &&
+      cmd.substr(0, 5) != "show_")
+    return nullptr;
   for (bool escapes : {true, false}) {
     const std::vector<Token> t = tokenize(query, len, escapes);
-    if (cmd == "select" && select_writes_or_locks(t)) return "mcp.read_only";
+    if (reads_file_writes_or_locks(t)) return "mcp.read_only";
     if (cmd == "set_option" && set_is_global(t)) return "mcp.read_only";
     if (cmd == "call" && !call_into_tool_pack(t)) return "mcp.read_only";
   }
@@ -435,16 +444,60 @@ inline bool is_system_schema(std::string_view db) {
          db == "performance_schema";
 }
 
+inline bool pfs_exposes_other_statements(std::string_view table) {
+  static constexpr std::string_view kPrefixes[] = {"events_statements_", "events_transactions_",
+                                                   "events_stages_"};
+  for (std::string_view prefix : kPrefixes)
+    if (table.size() >= prefix.size() && ieq(table.substr(0, prefix.size()), prefix)) return true;
+  return false;
+}
+
+inline bool identifier_is(const Token &t, std::string_view name) {
+  return (t.kind == Token::kWord || t.kind == Token::kQuotedIdent) && ieq(t.text, name);
+}
+
+inline bool pfs_history_tokens(const std::vector<Token> &t, std::string_view current_schema,
+                               bool schema_known) {
+  for (size_t i = 0; i < t.size(); ++i) {
+    if (i + 2 < t.size() && identifier_is(t[i], "performance_schema") &&
+        t[i + 1].kind == Token::kPunct && t[i + 1].text == "." &&
+        (t[i + 2].kind == Token::kWord || t[i + 2].kind == Token::kQuotedIdent) &&
+        pfs_exposes_other_statements(t[i + 2].text))
+      return true;
+    if ((t[i].kind != Token::kWord && t[i].kind != Token::kQuotedIdent) ||
+        !pfs_exposes_other_statements(t[i].text))
+      continue;
+    const bool qualified = i > 0 && t[i - 1].kind == Token::kPunct && t[i - 1].text == ".";
+    if (!qualified && (!schema_known || ieq(current_schema, "performance_schema"))) return true;
+  }
+  return false;
+}
+
+// Performance Schema engines do not raise the server's table-access events. Catch direct reads
+// in statement text too, in all NO_BACKSLASH_ESCAPES / ANSI_QUOTES readings. An unknown current
+// schema fails closed for an unqualified history table name.
+inline bool reads_pfs_history(const char *query, size_t len, std::string_view current_schema,
+                              bool schema_known) {
+  for (bool escapes : {true, false})
+    for (bool ansi : {false, true})
+      if (pfs_history_tokens(tokenize(query, len, escapes, ansi), current_schema, schema_known))
+        return true;
+  return false;
+}
+
 // Returns the option that denies a table access by an MCP session, or nullptr.
 // write is true for insert, update and delete accesses.
-inline const char *table_violation(const TablePolicy &p, std::string_view db, bool write) {
+inline const char *table_violation(const TablePolicy &p, std::string_view db, std::string_view table,
+                                   bool write) {
   if (write && p.read_only) return "mcp.read_only";
   // With lower_case_table_names 1 or 2 schema names compare case-insensitively (MYSQL is
   // mysql); with 0 they are distinct schemas.
   const auto is = [&](std::string_view name) { return p.case_insensitive_names ? ieq(db, name) : db == name; };
   if (is("mysql") || is("sys") || is("information_schema") || is("performance_schema")) {
-    // information_schema and performance_schema stay readable: the tools use them, and
-    // grants govern them. mysql (account and grant tables) and sys are denied.
+    // Performance Schema statement, transaction and stage history includes other sessions'
+    // SQL text. Status and variable tables remain available to the catalog tools.
+    if (p.deny_system_schemas && is("performance_schema") && pfs_exposes_other_statements(table))
+      return "mcp.deny_system_schemas";
     if (p.deny_system_schemas && (is("mysql") || is("sys"))) return "mcp.deny_system_schemas";
     return nullptr;
   }

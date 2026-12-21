@@ -1723,6 +1723,12 @@ void call_tool(const rapidjson::Value &params, Json &out, const std::string &acc
       tool_result(out, "run_query needs a string argument sql", true);
       return;
     }
+    static constexpr std::string_view kCallLabel = "/* mcp:tool=";
+    if (query->size() >= kCallLabel.size() &&
+        std::string_view(*query).substr(0, kCallLabel.size()) == kCallLabel) {
+      tool_result(out, "run_query does not accept a caller-supplied MCP tool-call label", true);
+      return;
+    }
     sql = *query;
   } else if (name == "ping") {
     // As mysql-mcp-server's ping: a failure is a result (success false), not a tool error.

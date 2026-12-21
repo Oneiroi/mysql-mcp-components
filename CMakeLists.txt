@@ -56,6 +56,8 @@ endfunction()
 
 add_library(component_mcp_guard SHARED src/mcp/guard/component_mcp_guard.cc)
 mcp_component(component_mcp_guard)
+find_package(Threads REQUIRED)
+target_link_libraries(component_mcp_guard PRIVATE Threads::Threads)
 install(TARGETS component_mcp_guard
   LIBRARY DESTINATION lib/plugin
   RUNTIME DESTINATION lib/plugin)
@@ -63,7 +65,6 @@ install(FILES src/mcp/guard/mcp_guard.json DESTINATION share/mysql/component)
 
 # Test only, not installed: runs SQL in impersonated command-service sessions, as
 # component_mcp does, for scripts/test-mcp-guard.sh.
-find_package(Threads REQUIRED)
 add_library(component_mcp_session_probe SHARED src/mcp/guard/test/component_mcp_session_probe.cc)
 mcp_component(component_mcp_session_probe)
 target_link_libraries(component_mcp_session_probe PRIVATE Threads::Threads)

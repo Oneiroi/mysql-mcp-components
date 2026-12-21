@@ -30,7 +30,7 @@ static void expect_ro(const char *cmd, const char *sql, bool denied) {
 }
 
 static void expect_table(const TablePolicy &p, const char *db, bool write, const char *want) {
-  const char *got = table_violation(p, db, write);
+  const char *got = table_violation(p, db, "t", write);
   if ((got == nullptr) != (want == nullptr) || (got && std::strcmp(got, want) != 0)) {
     std::printf("FAIL table %s write=%d got %s want %s\n", db, write, got ? got : "allow",
                 want ? want : "allow");
@@ -41,6 +41,13 @@ static void expect_table(const TablePolicy &p, const char *db, bool write, const
 static void expect_hidden(const char *cmd, const char *sql, bool hidden) {
   if (hides_table_reads(cmd, sql, std::strlen(sql)) != hidden) {
     std::printf("FAIL hidden %-12s %-60s want %s\n", cmd, sql, hidden ? "refuse" : "allow");
+    ++failures;
+  }
+}
+
+static void expect_pfs(const char *sql, const char *schema, bool schema_known, bool denied) {
+  if (reads_pfs_history(sql, std::strlen(sql), schema, schema_known) != denied) {
+    std::printf("FAIL PFS history %-70s want %s\n", sql, denied ? "deny" : "allow");
     ++failures;
   }
 }
@@ -81,6 +88,14 @@ int main() {
   expect_ro("select", "SELECT * FROM t FOR UPDATE", true);
   expect_ro("select", "SELECT * FROM t FOR SHARE SKIP LOCKED", true);
   expect_ro("select", "SELECT * FROM t LOCK IN SHARE MODE", true);
+  expect_ro("select", "SELECT LOAD_FILE('/etc/hostname')", true);
+  expect_ro("select", "SELECT /*!80000 LOAD_FILE('/etc/hostname') */", true);
+  expect_ro("set_option", "SET @contents = LOAD_FILE('/etc/hostname')", true);
+  expect_ro("do", "DO LOAD_FILE('/etc/hostname')", true);
+  expect_ro("call", "CALL mysql_mcp.list_tables(LOAD_FILE('/etc/hostname'))", true);
+  expect_ro("select", "SELECT 'LOAD_FILE('", false);
+  expect_ro("select", "SELECT `LOAD_FILE` FROM t", false);
+  expect_ro("select", "SELECT '\\', LOAD_FILE('/etc/hostname') -- '", true);
   expect_ro("select", "SELECT * FROM t /*!80000 FOR UPDATE */", true);
   expect_ro("select", "SELECT * FROM t /*M! FOR UPDATE */", true);
   expect_ro("set_option", "SET GLOBAL read_only = 0", true);
@@ -218,6 +233,13 @@ int main() {
   expect_table(p, "mysql", false, "mcp.deny_system_schemas");
   expect_table(p, "sys", false, "mcp.deny_system_schemas");
   expect_table(p, "performance_schema", false, nullptr);
+  if (table_violation(p, "performance_schema", "events_statements_current", false) == nullptr ||
+      table_violation(p, "performance_schema", "events_transactions_history_long", false) == nullptr ||
+      table_violation(p, "performance_schema", "events_stages_history", false) == nullptr ||
+      table_violation(p, "performance_schema", "global_variables", false) != nullptr) {
+    std::printf("FAIL performance_schema statement history policy\n");
+    ++failures;
+  }
   p.restrict_schemas = true;
   p.allowed_schemas = &none;  // mcp.allowed_schemas = ',': no schema
   expect_table(p, "shop", false, "mcp.allowed_schemas");
@@ -234,6 +256,10 @@ int main() {
   p.deny_system_schemas = false;
   p.read_only = false;
   expect_table(p, "mysql", false, nullptr);
+  if (table_violation(p, "performance_schema", "events_statements_current", false) != nullptr) {
+    std::printf("FAIL performance_schema history with deny_system_schemas OFF\n");
+    ++failures;
+  }
   expect_table(p, "shop", true, nullptr);
   expect_table(p, "hr", true, "mcp.allowed_schemas");
   // System schema names compare as the server does: MYSQL is mysql only with
@@ -246,6 +272,22 @@ int main() {
   expect_table(p, "Sys", false, "mcp.deny_system_schemas");
   expect_table(p, "Information_Schema", false, nullptr);
   p.case_insensitive_names = false;
+
+  // Performance Schema engines raise no table access events, so statement text closes that gap.
+  expect_pfs("SELECT SQL_TEXT FROM performance_schema.events_statements_current", "", true, true);
+  expect_pfs("SELECT STATE FROM `performance_schema`.`events_transactions_history`", "", true, true);
+  expect_pfs("SELECT EVENT_NAME FROM \"performance_schema\".\"events_stages_history_long\"", "", true, true);
+  expect_pfs("SELECT * FROM performance_schema.events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM EVENTS_STATEMENTS_HISTORY_LONG", "Performance_Schema", true, true);
+  expect_pfs("SELECT * FROM events_transactions_current", "", false, true);
+  expect_pfs("SELECT * FROM events_stages_current", "", true, false);
+  expect_pfs("SELECT * FROM app.events_statements_current", "", false, false);
+  expect_pfs("SELECT * FROM `app`.`events_statements_current`", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM performance_schema.global_status", "performance_schema", true, false);
+  expect_pfs("SELECT 'performance_schema.events_statements_current'", "performance_schema", true, false);
+  expect_pfs("SELECT 1 /* performance_schema.events_statements_current */", "", false, false);
+  expect_pfs("SELECT 1 FROM d1.t /*!80000 JOIN performance_schema.events_stages_current */", "", true, true);
 
   // Table reads without table access events (subqueries in SET, DO, CALL, SHOW; CHECK and
   // CHECKSUM TABLE) are refused under the schema rules.

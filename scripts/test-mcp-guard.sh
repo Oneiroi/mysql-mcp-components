@@ -103,6 +103,10 @@ denied "mcp: TRUNCATE" "$(mcp "TRUNCATE d1.t")" "mcp.read_only"
 denied "mcp: SELECT ... FOR UPDATE" "$(mcp "SELECT * FROM d1.t FOR UPDATE")" "mcp.read_only"
 denied "mcp: FOR SHARE in an executable comment" "$(mcp "SELECT * FROM d1.t /*!80000 FOR SHARE */")" "mcp.read_only"
 denied "mcp: SELECT ... INTO OUTFILE" "$(mcp "SELECT * FROM d1.t INTO OUTFILE '/tmp/x'")" "mcp.read_only"
+sql "GRANT FILE ON *.* TO mcp@'%'" >/dev/null
+denied "mcp: SELECT LOAD_FILE" "$(mcp "SELECT LOAD_FILE('/etc/hostname')")" "mcp.read_only"
+denied "mcp: LOAD_FILE into a session variable" "$(mcp "SET @contents = LOAD_FILE('/etc/hostname'); SELECT @contents")" "mcp.read_only"
+sql "REVOKE FILE ON *.* FROM mcp@'%'" >/dev/null
 denied "mcp: SET GLOBAL" "$(mcp "SET GLOBAL max_connections = 10")" "mcp.read_only"
 denied "mcp: CALL outside mysql_mcp" "$(mcp "CALL d1.nope()")" "mcp.read_only"
 denied "mcp: DELETE through PREPARE/EXECUTE" "$(mcp "PREPARE s FROM 'DELETE FROM d1.t'; EXECUTE s")" "mcp.read_only"
@@ -115,6 +119,13 @@ expect "mcp: nothing was written" "$(sql "SELECT COUNT(*) FROM d1.t")" "^1$"
 
 # --- schema rules ---------------------------------------------------------------------------
 denied "mcp: mysql schema (deny_system_schemas)" "$(mcp "SELECT COUNT(*) FROM mysql.user")" "mcp.deny_system_schemas"
+sql "GRANT SELECT ON performance_schema.* TO mcp@'%'" >/dev/null
+denied "mcp: Performance Schema statement history" "$(mcp "SELECT SQL_TEXT FROM performance_schema.events_statements_current")" "mcp.deny_system_schemas"
+denied "mcp: Performance Schema transaction history" "$(mcp "SELECT STATE FROM performance_schema.events_transactions_current")" "mcp.deny_system_schemas"
+denied "mcp: Performance Schema stage history" "$(mcp "SELECT EVENT_NAME FROM performance_schema.events_stages_current")" "mcp.deny_system_schemas"
+denied "mcp: unqualified history after USE performance_schema" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM events_statements_current")" "mcp.deny_system_schemas"
+denied "mcp: ANSI-quoted Performance Schema history" "$(mcp "SET SESSION sql_mode='ANSI_QUOTES'; SELECT \"SQL_TEXT\" FROM \"performance_schema\".\"events_statements_current\"")" "mcp.deny_system_schemas"
+expect "mcp: Performance Schema status remains readable" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
 
 # --- other accounts are not affected ---------------------------------------------------------
 expect "app (no MCP_USER) may write" "$(as app apppass1 "INSERT INTO d1.t VALUES (7); DELETE FROM d1.t WHERE i = 7; SELECT 'ok'")" "^ok$"
@@ -141,7 +152,9 @@ expect "mcp: allowed_schemas cleared" "$(mcp "SELECT COUNT(*) FROM d2.t")" "^0$"
 
 sql "SET GLOBAL mcp.deny_system_schemas = OFF" >/dev/null
 expect "mcp: mysql schema with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) > 0 FROM mysql.user")" "^1$"
+expect "mcp: statement history with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.events_statements_current")" "^1$"
 sql "SET GLOBAL mcp.deny_system_schemas = ON" >/dev/null
+sql "REVOKE SELECT ON performance_schema.* FROM mcp@'%'" >/dev/null
 
 # --- views, stored functions, multi-statement packets (RFC 0001 §5.2 item 7, Q3) --------------
 # The schema rules see the base tables of a statement, through views too. Statements of a
@@ -248,9 +261,14 @@ denied "mcp: SET_VAR(max_execution_time=0) hint" "$(mcp "SELECT /*+ SET_VAR(max_
 start=$(date +%s)
 slept=$(mcp "SELECT SLEEP(5) FROM d1.t")
 took=$(($(date +%s) - start))
-# Interrupted by the time limit: SLEEP() alone returns 1; reading a table, as here, the
-# statement fails with 3024 (ER_QUERY_TIMEOUT). Either way it must not run 5s.
-if [ "$took" -le 3 ] && { [ "$slept" = 1 ] || printf '%s' "$slept" | grep -q '^ERROR 3024 '; }; then ok "mcp: a 5s SELECT is stopped by the 1s limit (${took}s)"; else bad "mcp: time limit enforced" "took ${took}s, result '$slept'"; fi
+# The server timer reports 3024 or an interrupted SLEEP result; the watchdog reports 1317.
+if [ "$took" -le 3 ] && { [ "$slept" = 1 ] || printf '%s' "$slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s SELECT is stopped by the 1s limit (${took}s)"; else bad "mcp: time limit enforced" "took ${took}s, result '$slept'"; fi
+start=$(date +%s)
+do_slept=$(mcp "DO SLEEP(5)")
+took=$(($(date +%s) - start))
+# DO has no result set, and an interrupted DO SLEEP can complete with empty output.
+if [ "$took" -le 3 ] && { [ -z "$do_slept" ] || printf '%s' "$do_slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s DO is stopped by the 1s watchdog (${took}s)"; else bad "mcp: DO time limit enforced" "took ${took}s, result '$do_slept'"; fi
+expect "mcp: no timed-out DO left running" "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(5)%'")" "^0$"
 expect "app (no MCP_USER) keeps max_execution_time 0" "$(as app apppass1 "SELECT @@max_execution_time")" "^0$"
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
