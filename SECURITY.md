@@ -6,7 +6,7 @@ Security fixes are developed on `main` and released in the newest 1.0.x release.
 
 ## Report a vulnerability privately
 
-Use [GitHub private vulnerability reporting](https://github.com/askdba/mysql-mcp-components/security/advisories/new). Do not open a public issue, pull request, or discussion containing vulnerability details or a working reproduction.
+Report vulnerabilities privately by emailing the component maintainer, [Alkin Tezuysal](mailto:alkin.tezuysal@gmail.com). Do not open a public issue, pull request, or discussion containing vulnerability details or a working reproduction.
 
 Include the affected component and release, exact MySQL version and build, relevant non-secret configuration, impact, and steps to reproduce. Remove credentials, bearer tokens, customer data, and other secrets. The maintainers may ask for a private reproduction or a patched build to validate the report. Public disclosure should be coordinated with the maintainers after a fix is available.
 
@@ -16,7 +16,7 @@ The guard and endpoint treat SQL supplied by an authenticated MCP account or bea
 
 Database grants remain the primary access control. The guard supplements grants; it is not a substitute for them. In particular:
 
-- Give MCP accounts only the databases and routines they need. Avoid global `SELECT`, `FILE`, write privileges, and `EXECUTE` on application schemas.
+- Give MCP accounts only the databases and routines they need. Avoid `GRANT ALL`, global `SELECT`, `FILE`, write privileges, and `EXECUTE` on application schemas.
 - Keep `mcp.read_only` and `mcp.deny_system_schemas` enabled, configure `mcp.allowed_schemas`, and set a nonzero `mcp.max_execution_time_ms` appropriate for the workload.
 - Keep only the trusted tool pack in `mysql_mcp`. Review views, stored functions, and triggers for accesses that cross the intended schema boundary.
 - Keep `component_reference_cache` available at server startup and verify after installation or restart that `SHOW STATUS LIKE 'mcp.%'` reports the guard. Components running SQL for MCP accounts must emit the connection audit events described in the deployment guide.

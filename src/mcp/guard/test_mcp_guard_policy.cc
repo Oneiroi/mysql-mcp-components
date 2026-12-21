@@ -215,6 +215,12 @@ int main() {
       std::printf("FAIL tokenize quoting (%zu tokens)\n", t.size());
       ++failures;
     }
+    const char *ansi = "SELECT \"we\"\"ird\" FROM t";
+    std::vector<Token> a = tokenize(ansi, std::strlen(ansi), true, true);
+    if (a.size() != 4 || a[1].kind != Token::kQuotedIdent || a[1].text != "we\"ird") {
+      std::printf("FAIL tokenize ANSI quoting (%zu tokens)\n", a.size());
+      ++failures;
+    }
   }
   if (parse_schema_list(" shop , ,crm,").size() != 2) {
     std::printf("FAIL parse_schema_list\n");
