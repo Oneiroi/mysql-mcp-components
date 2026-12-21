@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Docs: don't grant MCP accounts `SELECT` on `performance_schema`.** The guard leaves it readable, so grants alone govern it, and several of its tables (`threads`, the statement, transaction and stage history tables, `prepared_statements_instances`, `user_variables_by_thread`, `data_locks`) show other sessions' statement text or data without `PROCESS`. The tools need no `performance_schema` grant (`global_status` and `global_variables` are readable by every account). `docs/MCP_COMPONENTS.md` now says so under Limits and in the `mcp.deny_system_schemas` row.
 - **Docs: the stored-function read limitation also applies through views** ([#2](https://github.com/askdba/mysql-mcp-components/issues/2)). A `SQL SECURITY DEFINER` view in an allowed schema checks `EXECUTE` on the functions it calls against its definer, so an MCP account without `EXECUTE` on them still gets their reads through the view. The mitigation in `docs/MCP_COMPONENTS.md` now covers views, and `scripts/test-mcp-guard.sh` shows this path in a second KNOWN LIMITATION check.
 
 ## [1.0.0] - 2026-12-11
