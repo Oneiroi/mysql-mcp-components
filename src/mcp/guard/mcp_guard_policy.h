@@ -13,10 +13,11 @@
 // unit-tested on their own (src/mcp/guard/test_mcp_guard_policy.cc).
 //
 // Statements are classified by the server's sql_command name (event_tracking_query),
-// which is exact. Four cases need the statement text as well: file-reading expressions,
-// SELECT ... INTO OUTFILE/DUMPFILE and locking reads (still sql_command "select"), SET
-// GLOBAL/PERSIST (still "set_option"), and CALL, which is allowed only into the mysql_mcp
-// tool pack.
+// which is exact. The statement text is scanned as well, for every admitted command
+// (any of them can evaluate an expression), for three things: file-reading expressions
+// and SELECT ... INTO OUTFILE/DUMPFILE and locking reads; SET GLOBAL/PERSIST (still
+// sql_command "set_option"); and CALL, which is allowed only into the mysql_mcp tool
+// pack.
 // The text is tokenized the way the server reads it: string literals and comments are
 // skipped, but the body of an executable comment (/*! ... */) is code.
 
@@ -151,7 +152,11 @@ inline bool ieq(std::string_view a, std::string_view b) {
 // An expression that reads a server file, or a SELECT that writes a file or takes row locks.
 inline bool reads_file_writes_or_locks(const std::vector<Token> &t) {
   for (size_t i = 0; i < t.size(); ++i) {
-    if (word_is(t, i, "LOAD_FILE") && i + 1 < t.size() && t[i + 1].kind == Token::kPunct &&
+    // LOAD_FILE is a native function: a backquoted or ANSI-quoted name followed by '('
+    // resolves to it too (confirmed on 8.4). A quoted name NOT followed by '(' is a column
+    // or table name and reads no file, so the negative control stays allowed.
+    if ((t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
+        ieq(t[i].text, "LOAD_FILE") && i + 1 < t.size() && t[i + 1].kind == Token::kPunct &&
         t[i + 1].text == "(")
       return true;
     if (word_is(t, i, "INTO") && (word_is(t, i + 1, "OUTFILE") || word_is(t, i + 1, "DUMPFILE")))
@@ -232,19 +237,21 @@ inline bool hides_table_reads(std::string_view cmd, const char *query, size_t le
 // Returns the option that denies the statement under mcp.read_only, or nullptr.
 // Where a quoted string ends depends on sql_mode (NO_BACKSLASH_ESCAPES, ANSI_QUOTES), which
 // a session may change. The text is therefore scanned both with and without backslash
-// escapes: a statement is denied if either reading finds a violation, and a CALL is
-// allowed only if both readings agree it targets mysql_mcp.
+// escapes, and both with and without ANSI_QUOTES ("..." a string or an identifier): a
+// statement is denied if any reading finds a violation, and a CALL is allowed only if all
+// readings agree it targets mysql_mcp.
+// The file-read scan runs for EVERY command read_only_command admits, not a list of them:
+// any allowed statement can evaluate an expression (KILL's thread id, a HANDLER READ's
+// WHERE, a CALL argument, a SET or DO expression), and a list drifts. The scan is cheap.
 inline const char *read_only_violation(std::string_view cmd, const char *query, size_t len) {
   if (!read_only_command(cmd)) return "mcp.read_only";
-  if (cmd != "select" && cmd != "set_option" && cmd != "do" && cmd != "call" &&
-      cmd.substr(0, 5) != "show_")
-    return nullptr;
-  for (bool escapes : {true, false}) {
-    const std::vector<Token> t = tokenize(query, len, escapes);
-    if (reads_file_writes_or_locks(t)) return "mcp.read_only";
-    if (cmd == "set_option" && set_is_global(t)) return "mcp.read_only";
-    if (cmd == "call" && !call_into_tool_pack(t)) return "mcp.read_only";
-  }
+  for (bool escapes : {true, false})
+    for (bool ansi : {false, true}) {
+      const std::vector<Token> t = tokenize(query, len, escapes, ansi);
+      if (reads_file_writes_or_locks(t)) return "mcp.read_only";
+      if (cmd == "set_option" && set_is_global(t)) return "mcp.read_only";
+      if (cmd == "call" && !call_into_tool_pack(t)) return "mcp.read_only";
+    }
   return nullptr;
 }
 
@@ -444,11 +451,22 @@ inline bool is_system_schema(std::string_view db) {
          db == "performance_schema";
 }
 
-inline bool pfs_exposes_other_statements(std::string_view table) {
-  static constexpr std::string_view kPrefixes[] = {"events_statements_", "events_transactions_",
-                                                   "events_stages_"};
-  for (std::string_view prefix : kPrefixes)
-    if (table.size() >= prefix.size() && ieq(table.substr(0, prefix.size()), prefix)) return true;
+// The Performance Schema tables an MCP session may read while mcp.deny_system_schemas=ON:
+// an allow-list of only what the tool pack and mysql-mcp-server actually query, derived
+// from the call sites in this repository (sql/mcp/mysql_mcp.sql: list_status reads
+// performance_schema.global_status; list_variables' comment names
+// performance_schema.global_variables as the Go server's fallback path) plus the guard's
+// own telemetry table performance_schema.mcp_tool_calls. Everything else can carry other
+// sessions' data: threads.PROCESSLIST_INFO and the events_* history (other sessions' SQL
+// text), user_variables_by_thread (their variable values), prepared_statements_instances
+// (their statement text), data_locks (their locked row values). A prefix deny-list missed
+// all but the events_* family.
+inline bool pfs_table_allowed(std::string_view table) {
+  static constexpr std::string_view kAllowed[] = {
+      "global_status", "global_variables", "mcp_tool_calls",
+  };
+  for (std::string_view a : kAllowed)
+    if (ieq(table, a)) return true;
   return false;
 }
 
@@ -456,19 +474,81 @@ inline bool identifier_is(const Token &t, std::string_view name) {
   return (t.kind == Token::kWord || t.kind == Token::kQuotedIdent) && ieq(t.text, name);
 }
 
+// Whether the comma at position c separates tables in a FROM list, as opposed to a
+// SELECT-list, IN-list or variable-list comma: walk backwards to the clause keyword
+// that governs it. A FROM/JOIN/STRAIGHT_JOIN/UPDATE met at the comma's own nesting
+// level opens a table list; a clause keyword met first (WHERE, GROUP, ORDER, ...) means
+// an expression list instead. Parentheses are tracked: a subquery's own SELECT does not
+// end the scan (FROM (SELECT 1) x, t2 is still a table list), and a comma inside
+// (SELECT 1, x) is not (its governing keyword is the inner SELECT). Unbalanced
+// parentheses can only come from invalid SQL, which the server refuses regardless.
+inline bool comma_is_table_list(const std::vector<Token> &t, size_t c) {
+  size_t depth = 0;  // the comma's own level; ")" behind it raises it, "(" lowers back
+  for (size_t j = c; j-- > 0;) {
+    const Token &tk = t[j];
+    if (tk.kind == Token::kPunct) {
+      if (tk.text == ")") ++depth;
+      else if (tk.text == "(" && depth > 0) --depth;
+      continue;
+    }
+    if (tk.kind != Token::kWord || depth > 0) continue;  // inside a subquery: keep walking
+    if (word_is(t, j, "FROM") || word_is(t, j, "JOIN") || word_is(t, j, "STRAIGHT_JOIN") ||
+        word_is(t, j, "UPDATE"))
+      return true;
+    if (word_is(t, j, "WHERE") || word_is(t, j, "GROUP") || word_is(t, j, "ORDER") ||
+        word_is(t, j, "HAVING") || word_is(t, j, "LIMIT") || word_is(t, j, "SELECT") ||
+        word_is(t, j, "UNION") || word_is(t, j, "SET") || word_is(t, j, "VALUES") ||
+        word_is(t, j, "WINDOW") || word_is(t, j, "INTO") || word_is(t, j, "FOR") ||
+        word_is(t, j, "LOCK"))
+      return false;
+  }
+  return false;
+}
+
+// Whether the identifier at position i sits where a table name can: after FROM, JOIN,
+// STRAIGHT_JOIN, a FROM-list comma, UPDATE, INTO, TABLE or HANDLER. An alias (SELECT 1 AS
+// events_statements_x), a column reference, or a SELECT-list comma (SELECT 1,
+// events_statements_x) is not a table position: it reads no table, so it is not denied.
+// A statement always starts with a keyword, so position 0 is never a table; the keyword
+// positions keep the unqualified-name fail-closed behaviour when the current schema is
+// performance_schema or unknown.
+inline bool pfs_table_reference_position(const std::vector<Token> &t, size_t i) {
+  if (i == 0) return false;
+  const Token &prev = t[i - 1];
+  if (prev.kind == Token::kPunct) return prev.text == "," && comma_is_table_list(t, i - 1);
+  return prev.kind == Token::kWord &&
+         (word_is(t, i - 1, "FROM") || word_is(t, i - 1, "JOIN") ||
+          word_is(t, i - 1, "STRAIGHT_JOIN") || word_is(t, i - 1, "UPDATE") ||
+          word_is(t, i - 1, "INTO") || word_is(t, i - 1, "TABLE") ||
+          word_is(t, i - 1, "HANDLER"));
+}
+
 inline bool pfs_history_tokens(const std::vector<Token> &t, std::string_view current_schema,
                                bool schema_known) {
   for (size_t i = 0; i < t.size(); ++i) {
-    if (i + 2 < t.size() && identifier_is(t[i], "performance_schema") &&
-        t[i + 1].kind == Token::kPunct && t[i + 1].text == "." &&
-        (t[i + 2].kind == Token::kWord || t[i + 2].kind == Token::kQuotedIdent) &&
-        pfs_exposes_other_statements(t[i + 2].text))
-      return true;
     if ((t[i].kind != Token::kWord && t[i].kind != Token::kQuotedIdent) ||
-        !pfs_exposes_other_statements(t[i].text))
+        pfs_table_allowed(t[i].text))
       continue;
     const bool qualified = i > 0 && t[i - 1].kind == Token::kPunct && t[i - 1].text == ".";
-    if (!qualified && (!schema_known || ieq(current_schema, "performance_schema"))) return true;
+    if (qualified) {
+      // schema.table: a table reference in any position; denied when the schema is
+      // performance_schema and the table is not on the allow-list. The schema name is
+      // two tokens back (the dot is between); another schema's table reads nothing of
+      // Performance Schema's.
+      if (i >= 2 && identifier_is(t[i - 2], "performance_schema")) return true;
+      continue;
+    }
+    // Unqualified: an identifier followed by '.' is a schema qualifier (its table is
+    // handled by the qualified branch above), and a system schema name is never a table
+    // name here either (such reads raise table access events, which table_violation
+    // checks by exact name). Only a table-reference position counts, and only when the
+    // current schema is performance_schema or cannot be read (fail closed).
+    if (i + 1 < t.size() && t[i + 1].kind == Token::kPunct && t[i + 1].text == ".") continue;
+    if (identifier_is(t[i], "performance_schema") || identifier_is(t[i], "mysql") ||
+        identifier_is(t[i], "sys") || identifier_is(t[i], "information_schema"))
+      continue;
+    if (!pfs_table_reference_position(t, i)) continue;
+    if (!schema_known || ieq(current_schema, "performance_schema")) return true;
   }
   return false;
 }
@@ -494,9 +574,11 @@ inline const char *table_violation(const TablePolicy &p, std::string_view db, st
   // mysql); with 0 they are distinct schemas.
   const auto is = [&](std::string_view name) { return p.case_insensitive_names ? ieq(db, name) : db == name; };
   if (is("mysql") || is("sys") || is("information_schema") || is("performance_schema")) {
-    // Performance Schema statement, transaction and stage history includes other sessions'
-    // SQL text. Status and variable tables remain available to the catalog tools.
-    if (p.deny_system_schemas && is("performance_schema") && pfs_exposes_other_statements(table))
+    // With mcp.deny_system_schemas=ON only the Performance Schema tables on the
+    // allow-list (pfs_table_allowed) stay available: the rest can carry other sessions'
+    // SQL text, variable values or lock data. Status and variable tables the catalog
+    // tools read remain available.
+    if (p.deny_system_schemas && is("performance_schema") && !pfs_table_allowed(table))
       return "mcp.deny_system_schemas";
     if (p.deny_system_schemas && (is("mysql") || is("sys"))) return "mcp.deny_system_schemas";
     return nullptr;

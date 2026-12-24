@@ -95,6 +95,19 @@ int main() {
   expect_ro("call", "CALL mysql_mcp.list_tables(LOAD_FILE('/etc/hostname'))", true);
   expect_ro("select", "SELECT 'LOAD_FILE('", false);
   expect_ro("select", "SELECT `LOAD_FILE` FROM t", false);
+  // A backquoted or ANSI-quoted LOAD_FILE followed by '(' resolves to the native function
+  // (confirmed on 8.4): denied. A quoted name NOT followed by '(' is a column: allowed.
+  expect_ro("select", "SELECT `LOAD_FILE`('/etc/hostname')", true);
+  expect_ro("select", "SELECT \"LOAD_FILE\"('/etc/hostname')", true);
+  expect_ro("select", "SELECT \"LOAD_FILE\" FROM t", false);
+  // KILL is allowed under read_only and evaluates a scalar expression whose value its
+  // error carries back (maintainer item 2): the scan now runs for every allowed command.
+  expect_ro("kill", "KILL QUERY (SELECT LOAD_FILE('/etc/hostname'))", true);
+  expect_ro("kill", "KILL QUERY 42", false);
+  // HANDLER ... READ ... WHERE evaluates an expression per row (CodeRabbit): same scan.
+  expect_ro("ha_read",
+            "HANDLER ht READ FIRST WHERE SUBSTRING(LOAD_FILE('/etc/hostname'),1,1)='x'", true);
+  expect_ro("ha_open", "HANDLER ht OPEN", false);
   expect_ro("select", "SELECT '\\', LOAD_FILE('/etc/hostname') -- '", true);
   expect_ro("select", "SELECT * FROM t /*!80000 FOR UPDATE */", true);
   expect_ro("select", "SELECT * FROM t /*M! FOR UPDATE */", true);
@@ -238,14 +251,22 @@ int main() {
   expect_table(p, "shop", true, "mcp.read_only");
   expect_table(p, "mysql", false, "mcp.deny_system_schemas");
   expect_table(p, "sys", false, "mcp.deny_system_schemas");
-  expect_table(p, "performance_schema", false, nullptr);
-  if (table_violation(p, "performance_schema", "events_statements_current", false) == nullptr ||
-      table_violation(p, "performance_schema", "events_transactions_history_long", false) == nullptr ||
-      table_violation(p, "performance_schema", "events_stages_history", false) == nullptr ||
-      table_violation(p, "performance_schema", "global_variables", false) != nullptr) {
-    std::printf("FAIL performance_schema statement history policy\n");
-    ++failures;
-  }
+  // With deny_system_schemas an arbitrary Performance Schema table is denied: only the
+  // allow-list (pfs_table_allowed) stays available (maintainer item 3).
+  expect_table(p, "performance_schema", false, "mcp.deny_system_schemas");
+  for (const char *t : {"global_status", "global_variables", "mcp_tool_calls"})
+    if (table_violation(p, "performance_schema", t, false) != nullptr) {
+      std::printf("FAIL performance_schema allow-listed table %s denied\n", t);
+      ++failures;
+    }
+  for (const char *t : {"events_statements_current", "events_transactions_history_long",
+                        "events_stages_history", "threads", "user_variables_by_thread",
+                        "prepared_statements_instances", "data_locks", "processlist",
+                        "setup_objects", "t"})
+    if (table_violation(p, "performance_schema", t, false) == nullptr) {
+      std::printf("FAIL performance_schema table %s not denied\n", t);
+      ++failures;
+    }
   p.restrict_schemas = true;
   p.allowed_schemas = &none;  // mcp.allowed_schemas = ',': no schema
   expect_table(p, "shop", false, "mcp.allowed_schemas");
@@ -294,6 +315,36 @@ int main() {
   expect_pfs("SELECT 'performance_schema.events_statements_current'", "performance_schema", true, false);
   expect_pfs("SELECT 1 /* performance_schema.events_statements_current */", "", false, false);
   expect_pfs("SELECT 1 FROM d1.t /*!80000 JOIN performance_schema.events_stages_current */", "", true, true);
+  // The allow-list applies to the statement-text scan too: tables that can carry other
+  // sessions' SQL text, variable values or lock data are denied by name (maintainer item 3).
+  expect_pfs("SELECT PROCESSLIST_INFO FROM performance_schema.threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM performance_schema.user_variables_by_thread", "", true, true);
+  expect_pfs("SELECT * FROM performance_schema.prepared_statements_instances", "", true, true);
+  expect_pfs("SELECT * FROM performance_schema.data_locks", "", true, true);
+  expect_pfs("SELECT * FROM performance_schema.mcp_tool_calls", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM performance_schema.global_variables", "performance_schema", true, false);
+  // An alias or column reference in a non-table position reads no table (maintainer item 6):
+  // allowed, while real table references in table positions stay denied.
+  expect_pfs("SELECT 1 AS events_statements_x", "performance_schema", true, false);
+  expect_pfs("SELECT 1 events_statements_seen", "performance_schema", true, false);
+  expect_pfs("SELECT SQL_TEXT AS events_stages_history FROM d1.t", "d1", true, false);
+  expect_pfs("SELECT * FROM d1.t, events_statements_current", "performance_schema", true, true);
+  expect_pfs("HANDLER events_statements_current OPEN", "performance_schema", true, true);
+  expect_pfs("UPDATE events_statements_current SET a = 1", "performance_schema", true, true);
+  // Comma disambiguation: a SELECT-list, IN-list or scalar-subquery comma is an
+  // expression position (allowed); a FROM-list comma is a table reference (denied),
+  // including after a subquery's closing paren.
+  expect_pfs("SELECT 1, events_statements_x", "performance_schema", true, false);
+  expect_pfs("SELECT a, events_statements_x FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t WHERE x IN (1, events_statements_x)", "performance_schema", true, false);
+  expect_pfs("SELECT (SELECT 1, 2) FROM d1.t", "d1", true, false);
+  expect_pfs("SELECT * FROM (SELECT 1) x, events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t t1, events_statements_current t2", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t JOIN events_statements_current ON 1 = 1", "performance_schema", true, true);
+  // STRAIGHT_JOIN introduces a table too (manager review): denied for a non-allow-listed
+  // name, allowed for an allow-listed one.
+  expect_pfs("SELECT * FROM d1.t STRAIGHT_JOIN events_statements_current ON 1 = 1", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t STRAIGHT_JOIN global_status ON 1 = 1", "performance_schema", true, false);
 
   // Table reads without table access events (subqueries in SET, DO, CALL, SHOW; CHECK and
   // CHECKSUM TABLE) are refused under the schema rules.

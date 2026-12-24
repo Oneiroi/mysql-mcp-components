@@ -30,6 +30,8 @@ trap cleanup EXIT
 # as USER PASS SQL: run SQL over TCP; prints rows (tab-separated) or the client error.
 as() { docker exec -i "$CNAME" mysql -h127.0.0.1 -u"$1" -p"$2" -N --batch -e "$3" 2>&1 | grep -v "Using a password"; }
 sql() { as root testpass "$1"; }
+# Over the unix socket: root@localhost carries the PROXY privilege, root@'%' (TCP) does not.
+sqllocal() { docker exec -i "$CNAME" mysql -uroot -ptestpass -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
 # Over TCP, so readiness cannot be reported by the entrypoint's temporary init server.
 wait_ready() {
 	for _ in $(seq 1 90); do
@@ -126,6 +128,19 @@ denied "mcp: Performance Schema stage history" "$(mcp "SELECT EVENT_NAME FROM pe
 denied "mcp: unqualified history after USE performance_schema" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM events_statements_current")" "mcp.deny_system_schemas"
 denied "mcp: ANSI-quoted Performance Schema history" "$(mcp "SET SESSION sql_mode='ANSI_QUOTES'; SELECT \"SQL_TEXT\" FROM \"performance_schema\".\"events_statements_current\"")" "mcp.deny_system_schemas"
 expect "mcp: Performance Schema status remains readable" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
+# The allow-list: only the tables the tool pack and mysql-mcp-server actually read stay
+# available; everything else can carry other sessions' SQL text, variable values or lock data.
+denied "mcp: threads (other sessions' PROCESSLIST_INFO)" "$(mcp "SELECT PROCESSLIST_INFO FROM performance_schema.threads LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: user_variables_by_thread" "$(mcp "SELECT VARIABLE_VALUE FROM performance_schema.user_variables_by_thread LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: prepared_statements_instances" "$(mcp "SELECT SQL_TEXT FROM performance_schema.prepared_statements_instances LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: data_locks" "$(mcp "SELECT LOCK_DATA FROM performance_schema.data_locks LIMIT 1")" "mcp.deny_system_schemas"
+expect "mcp: tool pack list_status (global_status) works" "$(mcp "CALL mysql_mcp.list_status('Uptime')")" "^Uptime"
+expect "mcp: mcp_tool_calls stays readable" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.mcp_tool_calls")" "^1$"
+expect "mcp: a history-named alias is not a table reference" "$(mcp "SELECT 1 AS events_statements_x")" "^1$"
+# STRAIGHT_JOIN introduces a table reference too (manager review): an unqualified
+# non-allow-listed PFS table after it is denied; an allow-listed one still works.
+denied "mcp: unqualified PFS table after STRAIGHT_JOIN" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t STRAIGHT_JOIN threads")" "mcp.deny_system_schemas"
+expect "mcp: STRAIGHT_JOIN to an allow-listed PFS table works" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t STRAIGHT_JOIN global_status")" "^1$"
 
 # --- other accounts are not affected ---------------------------------------------------------
 expect "app (no MCP_USER) may write" "$(as app apppass1 "INSERT INTO d1.t VALUES (7); DELETE FROM d1.t WHERE i = 7; SELECT 'ok'")" "^ok$"
@@ -270,6 +285,93 @@ took=$(($(date +%s) - start))
 if [ "$took" -le 3 ] && { [ -z "$do_slept" ] || printf '%s' "$do_slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s DO is stopped by the 1s watchdog (${took}s)"; else bad "mcp: DO time limit enforced" "took ${took}s, result '$do_slept'"; fi
 expect "mcp: no timed-out DO left running" "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(5)%'")" "^0$"
 expect "app (no MCP_USER) keeps max_execution_time 0" "$(as app apppass1 "SELECT @@max_execution_time")" "^0$"
+# --- PREPARE/EXECUTE must not orphan a watchdog ticket (maintainer item 1) -------------------
+# A SQL-level EXECUTE raises a top-level START for itself and a second one for the
+# prepared statement. If the inner registration overwrote the outer's, the orphaned
+# entry fired at its deadline and then every 5 s, killing whatever the session ran at
+# that moment - forever, the session disconnected included.
+expect "mcp: PREPARE/EXECUTE runs under the floor" "$(mcp "PREPARE s FROM 'SELECT 1 INTO @x'; EXECUTE s; DEALLOCATE PREPARE s; SELECT 'done'")" "^done$"
+sleep 7  # an orphaned (buggy) entry fires at its 1 s deadline, then re-kills every 5 s
+# 15 sub-second statements in one packet span more than one 5 s re-kill tick: with an
+# orphaned ticket at least one is killed mid-statement (ERROR 1317). --force keeps the
+# client going after an error.
+burst=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch --force -e "$(yes 'SELECT SLEEP(0.4);' | head -15 | tr '\n' ' ')" 2>&1 | grep -v "Using a password")
+# SELECT SLEEP() returns 0: fifteen "0" rows and no error means no orphan re-killed one.
+if [ "$(printf '%s\n' "$burst" | grep -c '^0$')" = 15 ] && ! printf '%s' "$burst" | grep -q ERROR; then
+	ok "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket"
+else
+	bad "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket" "got: $(printf '%s' "$burst" | head -c 200)"
+fi
+# --- inner-end/outer-end ordering: the ticket belongs to the outermost statement, and
+# the session comes out of a killed EXECUTE cleanly watchable. One connection: EXECUTE
+# of a 2 s prepared statement under the 1 s floor (killed at the floor), then a 3 s
+# SELECT (killed at its own floor), then a fast statement that must run free. A leaked
+# or double-removed ticket breaks the last two steps; the inner end of the prepared
+# statement must not unregister the outer EXECUTE's deadline while it runs.
+start=$(date +%s)
+ordered=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch --force -e "PREPARE s FROM 'SELECT SLEEP(2)'; EXECUTE s; DEALLOCATE PREPARE s; SELECT SLEEP(3); SELECT 'done'" 2>&1 | grep -v "Using a password")
+took=$(($(date +%s) - start))
+# An interrupted SLEEP can return the row 1 instead of an error; count either.
+kills=$(printf '%s\n' "$ordered" | grep -Ec 'ERROR (1317|3024)|^1$')
+if [ "$took" -le 8 ] && [ "$kills" -ge 2 ] && printf '%s\n' "$ordered" | grep -q '^done$'; then
+	ok "mcp: EXECUTE ordering: both timed statements killed, session still usable (${took}s)"
+else
+	bad "mcp: EXECUTE ordering: both timed statements killed, session still usable" "took ${took}s got: $(printf '%s' "$ordered" | head -c 200)"
+fi
+# --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
+# 20 sessions each start DO SLEEP(30) under a raised 8 s floor. A startup barrier first
+# proves all 20 statements are active at once (slow docker exec startup or early kills
+# must not make this a false pass), then every ticket comes due and the worker kills them
+# one after another, releasing each as soon as its own kill returns (a session's cleanup
+# does not wait for the batch's LATER tickets; kills stay sequential). This is stress
+# coverage only — the bounded time does not differentiate the release behaviour. The
+# 1 s floor is restored for the proxy test below.
+sql "SET GLOBAL mcp.max_execution_time_ms = 8000" >/dev/null
+start=$(date +%s)
+for _ in $(seq 1 20); do
+	docker exec -d "$CNAME" sh -c 'exec mysql -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(30)"' >/dev/null 2>&1
+done
+# Startup barrier: wait until all 20 statements are active at the same time.
+peak=0
+for _ in $(seq 1 150); do
+	peak=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(30)%'" | tr -d '[:space:]')
+	[ "$peak" = 20 ] && break
+	sleep 0.2
+done
+expect "20 simultaneous expiries: all 20 started and coexisted" "$peak" "^20$"
+# Every ticket is now due within seconds of its start; wait for all of them to stop.
+n=1
+for _ in $(seq 1 120); do
+	n=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(30)%'" | tr -d '[:space:]')
+	[ "$n" = 0 ] && break
+	sleep 0.5
+done
+took=$(($(date +%s) - start))
+expect "20 simultaneous expiries: all stopped" "$n" "^0$"
+if [ "$took" -le 30 ]; then ok "20 simultaneous expiries stopped within ${took}s"; else bad "20 simultaneous expiries stopped within ${took}s" "took too long"; fi
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+# --- a proxy-authenticated session: the watchdog's KILL is denied 1095, logged once ----------
+# MySQL checks KILL against the target's LOGIN user. A session authenticated through a
+# proxy (login: sproxy, effective: mcpacc, an MCP account) can never be killed by the
+# kill session impersonating mcpacc: error 1095 once, logged - not retried every second
+# forever (maintainer item 5). The mapping needs check_proxy_users=ON and a plugin that
+# signals it: caching_sha2_password never does (checked against the 8.4.11 source), so
+# the fixture uses sha256_password with sha256_password_proxy_users=ON, over TLS.
+sqllocal "SET GLOBAL check_proxy_users = ON; SET GLOBAL sha256_password_proxy_users = ON"
+sqllocal "CREATE USER sproxy@'%' IDENTIFIED WITH sha256_password BY 'sproxypass1'; CREATE USER mcpacc@'%' IDENTIFIED BY 'mcpaccpass1'; GRANT SELECT ON d1.* TO mcpacc@'%'; GRANT MCP_USER ON *.* TO mcpacc@'%'; GRANT PROXY ON 'mcpacc'@'%' TO 'sproxy'@'%'"
+expect "proxy session: the effective account is the MCP one" "$(as sproxy sproxypass1 "SELECT CURRENT_USER()")" "^mcpacc@"
+wlog_before=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog')
+start=$(date +%s)
+as sproxy sproxypass1 "DO SLEEP(3)" >/dev/null
+took=$(($(date +%s) - start))
+sleep 4  # a 1 s retry loop would log several more lines by now
+wlog_after=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog')
+# The statement runs its full 3 s: the server timer covers SELECTs only, and the
+# watchdog's kill is denied. The limitation is logged and documented, not retried away.
+if [ "$took" -ge 2 ] && [ "$took" -le 6 ]; then ok "proxy-authenticated session: DO SLEEP(3) runs to completion (${took}s)"; else bad "proxy-authenticated session: DO SLEEP(3) runs to completion" "took ${took}s"; fi
+expect "proxy-authenticated session: 1095 logged exactly once, no retry loop" "$wlog_after" "^$((wlog_before + 1))$"
+expect "the watchdog log line names error 1095 and the reason" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: watchdog' | tail -1)" "1095"
+sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_users = OFF; DROP USER sproxy@'%'; DROP USER mcpacc@'%'" >/dev/null
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
 # A session already connected gets a new limit at its next statement.

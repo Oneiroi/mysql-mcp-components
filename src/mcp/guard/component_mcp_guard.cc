@@ -378,16 +378,32 @@ SHOW_VAR status_vars[] = {
     {nullptr, nullptr, SHOW_LONGLONG, SHOW_SCOPE_GLOBAL}};
 bool status_registered = false;
 
+// Watchdog kill-session identity gate. Set on the watchdog thread around the KILL
+// QUERY execution: the query callback runs on that same thread while the command
+// executes (the only point where the kill session's THD is readable), and refuses
+// the statement unless the session's effective account is exactly the registered
+// one — fail closed, before the KILL runs. Null on every other thread.
+thread_local const std::string *tls_kill_account = nullptr;
+thread_local bool tls_kill_identity_rejected = false;
+
 // MySQL's max_execution_time covers only top-level read-only SELECT statements. Watch every
 // top-level MCP statement so the same floor also stops DO, stored-program calls and lock waits.
 class StatementWatchdog {
  public:
   using Clock = std::chrono::steady_clock;
 
-  void start() {
+  // Returns false when the thread could not be created: component init must then fail
+  // cleanly instead of letting std::thread's exception escape into mysqld's init path.
+  bool start() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (thread_.joinable()) return true;
     stopping_ = false;
-    thread_ = std::thread([this] { run(); });
+    try {
+      thread_ = std::thread([this] { run(); });
+    } catch (const std::system_error &) {
+      return false;
+    }
+    return true;
   }
 
   void stop() {
@@ -452,37 +468,104 @@ class StatementWatchdog {
           due.emplace_back(ticket, e);
         }
       if (due.empty()) continue;
+      // Kill each due ticket and release it as soon as its own kill returns, so a
+      // session thread blocked in remove() does not wait for the LATER tickets in the
+      // batch's connect-and-kill round trips. Kills remain sequential in ticket order
+      // (an earlier ticket's kill still delays a later one), which keeps each
+      // statement's late-kill sequencing intact.
       lock.unlock();
-      std::vector<std::pair<uint64_t, bool>> results;
-      for (const auto &[ticket, e] : due) results.emplace_back(ticket, kill_query(e));
-      lock.lock();
-      for (const auto &[ticket, sent] : results)
+      for (const auto &[ticket, e] : due) {
+        const KillResult r = kill_query(e);
+        lock.lock();
         if (auto it = entries_.find(ticket); it != entries_.end()) {
-          it->second.busy = false;
-          it->second.next = Clock::now() + (sent ? kRekill : kRetry);
+          if (r == KillResult::kPermanent) {
+            entries_.erase(it);  // retrying cannot help; logged by kill_query
+          } else {
+            it->second.busy = false;
+            it->second.next = Clock::now() + (r == KillResult::kSent ? kRekill : kRetry);
+          }
         }
-      cv_.notify_all();
+        cv_.notify_all();
+        lock.unlock();
+      }
+      lock.lock();  // the loop top iterates entries_ and waits with the lock held
     }
     lock.unlock();
     mysql_service_mysql_command_thread->end();
   }
 
-  static bool kill_query(const Entry &e) {
+  enum class KillResult {
+    kSent,      // the KILL reached the server (including "already finished"): re-kill later
+    kRetry,     // the kill session could not be made: try again at the short retry
+    kPermanent  // this entry can never kill (logged): drop it, stop retrying
+  };
+
+  static void log_watchdog(unsigned long long connection_id, const std::string &what) {
+    if (log_bi == nullptr) return;
+    LogEvent()
+        .type(LOG_TYPE_ERROR)
+        .prio(WARNING_LEVEL)
+        .errcode(kErLogPrintfMsg)
+        .subsys("mcp_guard")
+        .component("component: mcp_guard")
+        .message("mcp_guard: watchdog: MCP connection %llu: %s", connection_id, what.c_str());
+  }
+
+  static KillResult kill_query(const Entry &e) {
     MYSQL_H h = nullptr;
-    if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return false;
+    if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return KillResult::kRetry;
     if (mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_PROTOCOL, "local") ||
         mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_USER_NAME, e.user.c_str()) ||
         mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_HOST_NAME, e.host.c_str()) ||
         mysql_service_mysql_command_factory->connect(h)) {
       mysql_service_mysql_command_factory->close(h);
-      return false;
+      return KillResult::kRetry;
     }
+    // Fail closed: the query callback (same thread, valid THD while the command
+    // runs) refuses the statement unless the kill session's effective account is
+    // exactly the registered one, so the KILL only takes effect on an exact match.
+    const std::string account = e.user + "@" + e.host;
+    tls_kill_account = &account;
+    tls_kill_identity_rejected = false;
     const std::string sql = "KILL QUERY " + std::to_string(e.connection_id);
     const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
+    const bool id_rejected = tls_kill_identity_rejected;
+    tls_kill_account = nullptr;
+    tls_kill_identity_rejected = false;
     unsigned int err = 0;
-    if (!sent) mysql_service_mysql_command_error_info->sql_errno(h, &err);
+    char msg[1024] = {0};
+    char *msg_ptr = msg;
+    if (!sent) {
+      mysql_service_mysql_command_error_info->sql_errno(h, &err);
+      // On a "local" protocol connection the command backend reports a statement's
+      // error through its own context (sql_error), not through the client library's
+      // mysql_errno, which stays 0 (checked against the 8.4.11 source:
+      // csi_advanced_command routes errors to the consumer's Dom_ctx). Match the
+      // message as well as the number.
+      mysql_service_mysql_command_error_info->sql_error(h, &msg_ptr);
+    }
     mysql_service_mysql_command_factory->close(h);
-    return sent || err == 1094;  // ER_NO_SUCH_THREAD: the statement already finished
+    if (id_rejected) {
+      log_watchdog(e.connection_id,
+                   "kill session's effective account is not the registered one; KILL "
+                   "refused before it ran; statement left running");
+      return KillResult::kPermanent;
+    }
+    if (sent || err == 1094 || std::strstr(msg, "Unknown thread id") != nullptr)
+      return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
+    if (err == 1095 || std::strstr(msg, "not owner of thread") != nullptr) {
+      // "You are not owner of thread" (1095): MySQL checks KILL against the target's
+      // LOGIN user. A proxy-authenticated session (login: the proxy user, effective:
+      // the MCP account) can never be killed by the impersonated account, so retrying
+      // every second would loop for the statement's whole runtime. Give up once, log
+      // why, and leave the statement to the server's own limits (docs, Limits).
+      log_watchdog(e.connection_id,
+                   std::string("KILL QUERY denied (error 1095): the target session's login "
+                               "user is not the registered account (proxy authentication?): ") +
+                       msg + "; statement left running");
+      return KillResult::kPermanent;
+    }
+    return KillResult::kRetry;
   }
 
   std::mutex mutex_;
@@ -508,6 +591,11 @@ struct SessionState {
   std::string call_tool, call_req;  // its tool and request id
   bool in_call_statement = false;   // a labeled top-level statement is running
   uint64_t watch_ticket = 0;        // statement watchdog registration, or 0
+  // Top-level statement starts without a matching end: 1 for the outermost running
+  // statement (the one that owns watch_ticket), higher for the prepared statement a
+  // SQL-level EXECUTE runs inside itself. Statements of a stored program raise nested
+  // events, not these, so they do not count here.
+  unsigned nesting = 0;
   std::chrono::steady_clock::time_point statement_start;
 };
 
@@ -1022,6 +1110,7 @@ bool Event_tracking_connection_implementation::callback(
           state->applied_time_limit = kTimeLimitNotApplied;
           state->call_seq = 0;  // a new account starts new tool calls
           state->call_req.clear();
+          state->nesting = 0;  // change-user happens between statements
         }
         if (state != nullptr) state->account = session_account(thd);
         apply_time_limit(thd, state);
@@ -1086,6 +1175,20 @@ mysql_event_tracking_query_subclass_t Event_tracking_query_implementation::filte
 
 bool Event_tracking_query_implementation::callback(const mysql_event_tracking_query_data *data) {
   MYSQL_THD thd = current_thd_or_null();
+  // Watchdog kill session: the statement's session must be exactly the registered
+  // account. This runs on the watchdog thread while the KILL QUERY executes — the
+  // only point its THD is readable — and refuses the statement at its start, so a
+  // grant entry that changed mid-statement cannot make the KILL take effect under
+  // another identity. Fail closed: no readable session account, no KILL.
+  if (tls_kill_account != nullptr) {
+    const std::string acct = thd == nullptr ? std::string() : session_account(thd);
+    if (acct != *tls_kill_account) {
+      tls_kill_identity_rejected = true;
+      mysql_error_service_emit_printf(mysql_service_mysql_runtime_error,
+                                       kErOptionPreventsStatement, 0, "mcp_guard");
+      return true;
+    }
+  }
   bool failed = false;
   SessionState *state = classify(thd, &failed);
   if (failed)
@@ -1093,8 +1196,15 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
                 "statement refused: session state unavailable");
   if (state == nullptr) return false;
   if (data->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
-    statement_watchdog.remove(state->watch_ticket);
-    state->watch_ticket = 0;
+    // Only the outermost statement's end removes the watchdog ticket: a SQL-level
+    // EXECUTE raises a top-level start and end for itself and a second top-level pair
+    // for the prepared statement it runs; the inner pair must not unregister the
+    // outer's deadline while the outer statement is still running.
+    if (state->nesting > 0) --state->nesting;
+    if (state->nesting == 0) {
+      statement_watchdog.remove(state->watch_ticket);
+      state->watch_ticket = 0;
+    }
     track_statement_end(state, data->status);  // performance_schema.mcp_tool_calls
     return false;
   }
@@ -1103,6 +1213,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   const size_t len = data->query.str ? data->query.length : 0;
   if (data->event_subclass == EVENT_TRACKING_QUERY_START) {
     ++statements_total;
+    ++state->nesting;  // statements of a stored program raise nested events, not these
     apply_time_limit(thd, state);  // picks up a changed mcp.max_execution_time_ms
     track_statement_start(state, data->connection_id, query, len);
   }
@@ -1110,7 +1221,10 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   // A statement refused at its start raises no STATUS_END event: end it here.
   const auto refuse = [&](const char *option) {
     const bool r = deny(option, statements_denied, data->connection_id, text, state);
-    if (data->event_subclass == EVENT_TRACKING_QUERY_START) track_statement_end(state, 1);
+    if (data->event_subclass == EVENT_TRACKING_QUERY_START) {
+      track_statement_end(state, 1);
+      if (state->nesting > 0) --state->nesting;  // no STATUS_END follows a refusal
+    }
     return r;
   };
   if (!opt_enabled) return refuse("mcp.enabled");
@@ -1133,7 +1247,14 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   }
   const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms);
   if (why != nullptr) return refuse(why);
-  if (data->event_subclass == EVENT_TRACKING_QUERY_START)
+  if (data->event_subclass == EVENT_TRACKING_QUERY_START && state->nesting == 1 &&
+      state->watch_ticket == 0)
+    // The outermost statement's deadline governs, and only the outermost statement
+    // registers: a SQL-level EXECUTE raises a top-level START for itself and a second
+    // one for the prepared statement; registering the inner one would overwrite
+    // (orphan) the outer's ticket, which then fires at its deadline and re-kills every
+    // 5 s forever, killing whatever that session runs next. The matching STATUS_ENDs
+    // decrement nesting, and only the outermost one removes the ticket.
     state->watch_ticket =
         statement_watchdog.add(data->connection_id, state->account, opt_max_execution_time_ms);
   return false;
@@ -1235,7 +1356,12 @@ mysql_service_status_t mcp_guard_init() {
     return 1;
   }
   read_lower_case_table_names();
-  statement_watchdog.start();
+  if (!statement_watchdog.start()) {
+    // The watchdog thread could not be created: fail the component's init cleanly rather
+    // than let std::thread's exception escape into mysqld.
+    mcp_guard_deinit();
+    return 1;
+  }
   return 0;
 }
 
