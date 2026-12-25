@@ -14,6 +14,7 @@
 
 #include "mcp_guard_policy.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -403,6 +404,35 @@ int main() {
     long_tbl += ", events_statements_current";
     expect_pfs(long_tbl.c_str(), "performance_schema", true, true);
   }
+
+  // Time-bound 12,000-item long lists (regression guard for the O(n^2) comma walk):
+  // reads_pfs_history runs all four escape/quote readings and must stay well under 2 s.
+  {
+    auto check_pfs_time_bound = [](const char *label, const std::string &sql,
+                                   const char *schema, bool expect_deny, long max_ms) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool denied = reads_pfs_history(sql.c_str(), sql.size(), schema, true, 80411);
+      const auto t1 = std::chrono::steady_clock::now();
+      const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+      if (denied != expect_deny || ms > max_ms) {
+        std::printf("FAIL PFS time-bound %s: denied=%d want %d, %ld ms (bound %ld ms)\n",
+                    label, denied ? 1 : 0, expect_deny ? 1 : 0, ms, max_ms);
+        ++failures;
+      } else {
+        std::printf("ok PFS time-bound %s: %ld ms (bound %ld ms)\n", label, ms, max_ms);
+      }
+    };
+    std::string const12k = "SELECT ";
+    for (int k = 0; k < 12000; ++k) const12k += (k ? ",1" : "1");
+    check_pfs_time_bound("12000-constant list (d1)", const12k, "d1", false, 2000);
+    check_pfs_time_bound("12000-constant list (performance_schema)", const12k,
+                         "performance_schema", false, 2000);
+    std::string tbl12k = "SELECT * FROM d1.t";
+    for (int k = 0; k < 11999; ++k) tbl12k += ", d" + std::to_string(k) + ".t";
+    tbl12k += ", events_statements_current";
+    check_pfs_time_bound("12000-table list ending in unqualified PFS table", tbl12k,
+                         "performance_schema", true, 2000);
+  }
   // Chunk-1 compatibility correction: INTO arms the immediate reference candidate (the
   // old classifier treated an identifier right after INTO as a table position) but a
   // comma after it is a variable-list comma, not a table-list comma.
@@ -426,15 +456,52 @@ int main() {
   expect_pfs("SELECT * FROM d1.t INTO OUTFILE '/tmp/x'", "performance_schema", true, true);
   expect_pfs("INSERT INTO events_statements_current (i) SELECT 1 FROM d1.t", "performance_schema", true, true);
 
-  // --- F3: schema-qualified column vs table alias named like the schema ---------------------
+  // --- F3 (maintainer rule): non-allowlisted performance_schema.X denied unconditionally ----
+  // No table-position check and no exemption for a table alias named performance_schema.
   expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status AS performance_schema",
-             "performance_schema", true, false);
+             "performance_schema", true, true);
   expect_pfs("SELECT `performance_schema`.VARIABLE_NAME FROM performance_schema.global_status AS `performance_schema`",
-             "performance_schema", true, false);
+             "performance_schema", true, true);
   expect_pfs("SELECT performance_schema.events_statements_current FROM d1.t AS performance_schema",
-             "performance_schema", true, false);
+             "performance_schema", true, true);
   expect_pfs("SELECT * FROM d1.t AS performance_schema, performance_schema.threads", "performance_schema", true, true);
   expect_pfs("SELECT * FROM (performance_schema.events_statements_current)", "performance_schema", true, true);
+  // Exact probe strings from the PR #19 integration tests (Q1/Q2): the COUNT() wrapper and
+  // the alias in the FROM do not change the qualified-branch denial. Pinned at both the
+  // default server_version and 80411.
+  expect_pfs("SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status AS performance_schema",
+             "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status AS performance_schema",
+             "performance_schema", true, true, 80411);
+  expect_pfs("SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status performance_schema",
+             "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status performance_schema",
+             "performance_schema", true, true, 80411);
+  // Intentional fail-closed over-blocking: a schema-qualified column spelling
+  // performance_schema.<col> on a non-allow-listed name (VARIABLE_NAME is a column of
+  // global_status here, not an allow-listed table name) is denied even on a real
+  // performance_schema.global_status reference without an alias.
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status",
+             "performance_schema", true, true);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status",
+             "d1", true, true);
+  // Positive allow controls: allow-listed table refs and ordinary column aliases.
+  expect_pfs("SELECT g.VARIABLE_NAME FROM performance_schema.global_status AS g",
+             "performance_schema", true, false);
+  expect_pfs("SELECT g.VARIABLE_NAME FROM performance_schema.global_status AS g",
+             "d1", true, false);
+  expect_pfs("SELECT VARIABLE_NAME FROM performance_schema.global_status",
+             "performance_schema", true, false);
+  expect_pfs("SELECT * FROM performance_schema.global_status", "d1", true, false);
+  // Ordinary (non-performance_schema) table aliases in the Q1/Q2 shape stay allowed,
+  // explicit and implicit, on the allow-listed global_status table.
+  expect_pfs("SELECT COUNT(g.VARIABLE_NAME) >= 0 FROM global_status AS g", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(g.VARIABLE_NAME) >= 0 FROM global_status g", "performance_schema", true, false);
+  expect_pfs("SELECT g.THREAD_ID FROM performance_schema.threads AS g", "d1", true, true);
+  // 3-part names: non-allow-listed middle name is denied; allow-listed middle name passes.
+  expect_pfs("SELECT performance_schema.threads.THREAD_ID FROM performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM performance_schema.global_status",
+             "d1", true, false);
 
   // --- F4: CTE resolution (grammar live-verified on 8.4.11) ----------------------------------
   expect_pfs("WITH c AS (SELECT 1 AS n) SELECT n FROM c", "performance_schema", true, false);
@@ -648,7 +715,7 @@ int main() {
   expect_pfs("SELECT TRUNCATE(performance_schema.events_statements_current, 1) FROM global_status", "d1", true, true);
   expect_pfs("SELECT REPLACE('a','b','c'); TRUNCATE threads", "performance_schema", true, true);
 
-  // --- F1: MariaDB /*M! bodies must not forge ps_alias or disarm table_start -------
+  // --- F1: MariaDB /*M! bodies must not forge CTE/table_start or bypass PFS denies -------
   // Exact brokered bypass payload: pre-fix ALLOW (deny=false), must now deny.
   expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", true, true);
   expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", false, true);
@@ -667,10 +734,11 @@ int main() {
   expect_pfs("SELECT * FROM /*M! (SELECT 1) AS performance_schema */ performance_schema.threads", "d1", true, true);
   // Unclosed /*M! swallows to EOF like the server (which rejects unclosed comment): no crash.
   expect_pfs("SELECT 1 FROM /*M! AS performance_schema WHERE performance_schema.threads", "d1", true, false);
-  // Real table alias carve-out still works, including inside MySQL /*! ... */ bodies.
-  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status AS performance_schema /*M! WHERE */", "performance_schema", true, false);
-  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, false);
-  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, false, 80411);
+  // Real table aliases named performance_schema never unlock performance_schema.X;
+  // /*M! bodies stay skipped and executing /*! bodies cannot change that.
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status AS performance_schema /*M! WHERE */", "performance_schema", true, true);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, true);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, true, 80411);
   expect_pfs("SELECT 1 FROM d1.t /*!80000 WHERE */ JOIN performance_schema.threads ON 1=1", "d1", true, true);
 
   // --- F2: nonreserved TRUNCATE / HANDLER as column aliases vs statement DML ------
@@ -795,53 +863,37 @@ int main() {
   // For 9999999 version is 99999 (> 80411 -> server skips whole body; live-verified 8.4.11:
   // SELECT 1 /*!9999999 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */
   // returned single row 1). Over-scanning this skipped body is NOT fail-closed: leaked
-  // tokens can forge ps_alias/CTE state. At server_version=0 we never skip (read_only and
+  // tokens can forge CTE scope or disarm table_start. At server_version=0 we never skip (read_only and
   // default callers) so the 9999999 body is still scanned and denied below.
   expect_pfs("SELECT /*!9999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);
   expect_pfs("SELECT /*!9999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, true, 0);
 
-  // --- F3/R2/R3: the performance_schema table-alias carve-out, scope-faithful ---------------
-  // Explicit AS, implicit and backquoted aliases qualify a column: no PFS table is read.
-  expect_pfs("SELECT performance_schema.threads FROM d1.t AS performance_schema WHERE x = 1", "d1", true, false);
-  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status performance_schema", "performance_schema", true, false);
-  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status `performance_schema`", "performance_schema", true, false);
-  // A correlated outer alias stays visible inside a subquery (with and without an inner FROM).
-  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE (SELECT performance_schema.events_statements_current) = 777", "d1", true, false);
-  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE EXISTS (SELECT 1 FROM d1.u WHERE u.i = performance_schema.i)", "d1", true, false);
-  // An inner subquery's alias does NOT leak outward.
+  // --- F3/R2/R3 (maintainer rule): no performance_schema alias exemption anywhere ---------
+  // Explicit AS, implicit and backquoted aliases named performance_schema never exempt a
+  // non-allow-listed performance_schema.X reference, wherever X is non-allow-listed.
+  expect_pfs("SELECT performance_schema.threads FROM d1.t AS performance_schema WHERE x = 1", "d1", true, true);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status performance_schema", "performance_schema", true, true);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status `performance_schema`", "performance_schema", true, true);
+  // Correlated references inside subqueries and outer-scope qualifiers are denied too.
+  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE (SELECT performance_schema.events_statements_current) = 777", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE EXISTS (SELECT 1 FROM d1.u WHERE u.i = performance_schema.i)", "d1", true, true);
+  expect_pfs("SELECT g.i FROM d1.t AS g WHERE EXISTS (SELECT 1 FROM d1.u WHERE u.i = g.i)", "d1", true, false);
+  // Inner-subquery, CTE-body and set-op right-branch references never leak an exemption.
   expect_pfs("SELECT performance_schema.threads FROM (SELECT 1 AS z FROM d1.u AS performance_schema) x", "d1", true, true);
-  // A CTE body's alias does NOT leak outside the body.
   expect_pfs("WITH c AS (SELECT 1 FROM d1.t AS performance_schema) SELECT performance_schema.threads FROM d1.u", "d1", true, true);
   expect_pfs("SELECT * FROM (SELECT 1 FROM d1.t AS performance_schema) d1, performance_schema.threads", "d1", true, true);
-  // LC-7 right-branch alias does NOT leak outward (R2: the converted frame gets a NEW child
-  // scope node, so the right branch's alias marks only its own query block).
   expect_pfs("SELECT performance_schema.threads FROM d1.t WHERE (SELECT 1) IN ((SELECT 1) UNION SELECT 1 FROM d1.u AS performance_schema)", "d1", true, true);
-  // A comma-position qualifier is a real table reference even with the alias in scope.
   expect_pfs("SELECT performance_schema.events_statements_current FROM d1.t AS performance_schema, performance_schema.events_statements_current", "d1", true, true);
-  // Three-part references are NEVER exempted by the alias.
+  // Three-part references with a non-allow-listed middle name are denied; an allow-listed
+  // middle table name passes because pfs_table_allowed is checked on the token after '.'.
   expect_pfs("SELECT performance_schema.events_statements_current.SQL_TEXT FROM d1.t AS performance_schema", "d1", true, true);
   expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, false);  // allow-listed table
-  // Parenthesized table factor: the inner alias is visible in the query block.
-  expect_pfs("SELECT performance_schema.i FROM (d1.t AS performance_schema) x WHERE performance_schema.i > 0", "d1", true, false);
-  // A COLUMN alias named performance_schema does not set the carve-out: assert the
-  // scan_context flag directly (precision), plus the fail-closed statement outcome.
-  {
-    const char *q = "SELECT 1 AS performance_schema FROM d1.t WHERE performance_schema.i = 1";
-    std::vector<Token> tk = tokenize(q, std::strlen(q));
-    ScanCtx ctx = scan_context(tk);
-    size_t where_ps = 0;
-    for (size_t k = 0; k + 1 < tk.size(); ++k)
-      if (ieq(tk[k].text, "PERFORMANCE_SCHEMA") && tk[k + 1].kind == Token::kPunct &&
-          tk[k + 1].text == ".")
-        where_ps = k;
-    if (ctx.ps_alias_in_scope[where_ps]) {
-      std::printf("FAIL column alias must not set ps_alias_in_scope\n");
-      ++failures;
-    }
-    // The 2-part performance_schema.i reference fails closed (no table alias in scope);
-    // MySQL itself rejects the statement (a column alias is not visible in WHERE).
-    expect_pfs(q, "d1", true, true);
-  }
+  expect_pfs("SELECT performance_schema.i FROM (d1.t AS performance_schema) x WHERE performance_schema.i > 0", "d1", true, true);
+  // A COLUMN alias named performance_schema never exempts a following reference either;
+  // the 2-part performance_schema.i reference is denied (MySQL itself rejects the query
+  // because a column alias is not visible in WHERE).
+  expect_pfs("SELECT 1 AS performance_schema FROM d1.t WHERE performance_schema.i = 1", "d1", true, true);
+  expect_pfs("SELECT 1 AS performance_schema FROM d1.t", "d1", true, false);
 
   // --- Multi-DELETE with a schema-qualified target (live-probed on 8.4.11) ------------------
   // MySQL 8.4.11 REJECTS a schema-qualified multi-DELETE target outright:
@@ -851,11 +903,10 @@ int main() {
   // global_status target; the aliased-source form "DELETE x FROM
   // performance_schema.setup_consumers AS x JOIN ..." parses but the server denies DELETE
   // on PFS even for root: ERROR 1142). The plan's DELETE factor-arming is therefore NOT
-  // added — its condition (server acceptance) did not hold. The scanner still fails closed
-  // on the no-alias form; the trailing-alias form is a residual that the server's 1109
-  // rejection makes unreachable (pinned here as documentation of the current behavior).
+  // added — its condition (server acceptance) did not hold. The scanner fails closed on
+  // both forms (the non-allow-listed middle name setup_consumers is denied under any alias).
   expect_pfs("DELETE performance_schema.setup_consumers FROM d1.t WHERE 0", "d1", true, true);
-  expect_pfs("DELETE performance_schema.setup_consumers FROM d1.t AS performance_schema WHERE 0", "d1", true, false);
+  expect_pfs("DELETE performance_schema.setup_consumers FROM d1.t AS performance_schema WHERE 0", "d1", true, true);
   expect_pfs("DELETE performance_schema.global_status FROM d1.t WHERE 0", "d1", true, false);
 
   // LATERAL and JSON_TABLE factors are derived data sources, not PFS base tables (only
@@ -893,16 +944,17 @@ int main() {
   expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) INTERSECT SELECT 1 FROM threads)", "performance_schema", true, true);
   expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) UNION SELECT THREAD_ID FROM threads)", "", false, true);
   expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) UNION SELECT 1 FROM global_status)", "performance_schema", true, false);
-  // ON keyword cannot precede an implicit alias (cannot_precede_alias): ON performance_schema.c
-  // must not set ps_alias on the query block (otherwise it exempts real PFS tables in block).
+  // Qualified performance_schema.c after ON is denied unconditionally as a non-allow-listed
+  // performance_schema qualifier, regardless of surrounding join/ON syntax.
   expect_pfs("SELECT performance_schema.threads FROM d1.t a JOIN d2.t2 b ON performance_schema.c = 1", "d1", true, true);
   expect_pfs("SELECT performance_schema.threads FROM d1.t a JOIN d2.t2 b ON x = 1 AND performance_schema.c = 1", "d1", true, true);
-  // Implicit performance_schema alias after derived-table ')' and after backquoted table name,
-  // and implicit (no AS) alias inside a kTable factor, set ps_alias for column qualification.
-  expect_pfs("SELECT performance_schema.i FROM (SELECT 1 AS i) performance_schema", "d1", true, false);
-  expect_pfs("SELECT performance_schema.i FROM `t` performance_schema", "d1", true, false);
-  expect_pfs("SELECT performance_schema.i FROM (d1.t performance_schema) WHERE performance_schema.i > 0", "d1", true, false);
-  // Comma-position qualified PFS table after those aliases is a real table and still denies.
+  // Implicit performance_schema aliases after a derived-table ')', after a backquoted
+  // table name or inside a kTable factor never exempt performance_schema.i.
+  expect_pfs("SELECT performance_schema.i FROM (SELECT 1 AS i) performance_schema", "d1", true, true);
+  expect_pfs("SELECT performance_schema.i FROM `t` performance_schema", "d1", true, true);
+  expect_pfs("SELECT performance_schema.i FROM (d1.t performance_schema) WHERE performance_schema.i > 0", "d1", true, true);
+  // Ordinary implicit aliases on derived tables stay allowed when qualifying columns.
+  expect_pfs("SELECT ps2.i FROM (SELECT 1 AS i) ps2", "d1", true, false);
   expect_pfs("SELECT * FROM (SELECT 1) performance_schema, performance_schema.threads", "d1", true, true);
   expect_pfs("SELECT * FROM `t` performance_schema, performance_schema.threads", "d1", true, true);
   // CTE-definition state clears to kCteNone after last body: main-query table comma is a table.
@@ -1221,6 +1273,64 @@ int main() {
     if (!reads_pfs_history(full.data(), full.size(), "d1", true, 80411)) {
       std::printf("FAIL embedded-NUL -- comment did not resume tokens after NUL\n");
       ++failures;
+    }
+  }
+
+  // --- CodeRabbit round-3 review regressions (DUAL, SHOW db operands, 0x5C charsets) ---
+  expect_pfs("SELECT 1 FROM DUAL", "performance_schema", true, false);
+  expect_pfs("SELECT 1 FROM dual", "performance_schema", true, false);
+  expect_pfs("SELECT 1 FROM `DUAL`", "performance_schema", true, true);
+  expect_pfs("SELECT (SELECT COUNT(*) FROM threads) FROM DUAL", "performance_schema", true, true);
+  expect_pfs("SELECT 1 FROM DUAL WHERE EXISTS (SELECT 1 FROM threads)", "performance_schema", true, true);
+  expect_pfs("SELECT 1 FROM DUAL WHERE (SELECT COUNT(*) FROM threads) > 0", "performance_schema", true, true);
+  expect_pfs("SHOW TABLES FROM d1", "performance_schema", true, false);
+  expect_pfs("USE performance_schema; SHOW TABLES FROM d1", "performance_schema", true, false);
+  expect_pfs("SHOW FULL TABLES FROM d1", "performance_schema", true, false);
+  expect_pfs("SHOW TABLE STATUS FROM d1", "performance_schema", true, false);
+  expect_pfs("SHOW TABLE STATUS", "performance_schema", true, false);
+  expect_pfs("SHOW TABLE STATUS IN d1", "performance_schema", true, false);
+  expect_pfs("SHOW TABLES FROM `d-1`", "performance_schema", true, false);
+  expect_pfs("SHOW TABLES FROM performance_schema", "performance_schema", true, false);
+  expect_pfs("SHOW TABLES FROM performance_schema WHERE (SELECT COUNT(*) FROM threads) > 0", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM performance_schema.threads WHERE 'x' IN (SHOW TABLES FROM d1)", "performance_schema", true, true);
+  // Subquery inside FROM is never a SHOW db operand
+  expect_pfs("SELECT * FROM (SELECT * FROM threads) x", "performance_schema", true, true);
+  // SHOW database operand still must not mask a later real PFS reference
+  expect_pfs("SHOW TABLES FROM d1 LIKE '%'", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM threads UNION SELECT 1", "performance_schema", true, true);
+  {
+    // GBK exact server-verified bytes: guard previously returned nullptr while server ran LOAD_FILE.
+    const std::string gbk_payload = std::string("SELECT '") + "\xe0\x5c" + "\\'" + "', LOAD_FILE('/etc/hostname')";
+    if (gbk_payload.size() != 41) { std::printf("FAIL gbk payload length\n"); ++failures; }
+    for (const char *cs : {"gbk", "GBK", "gb18030", "big5", "sjis", "cp932"}) {
+      const char *w = read_only_violation("select", gbk_payload.data(), gbk_payload.size(), 80411, cs);
+      if (w == nullptr || std::string_view(w) != "mcp.read_only") {
+        std::printf("FAIL charset %s did not deny gbk payload with mcp.read_only\n", cs); ++failures;
+      }
+      // Pure ASCII statements under same charset remain allowed, including recovery SET NAMES.
+      if (read_only_violation("select", "SELECT 1", 8, 80411, cs) != nullptr ||
+          read_only_violation("set_option", "SET NAMES utf8mb4", 16, 80411, cs) != nullptr) {
+        std::printf("FAIL pure-ASCII statement denied under %s\n", cs); ++failures;
+      }
+    }
+    // Safe charsets and default arg keep ordinary non-ASCII strings allowed when clean.
+    const std::string clean_nonascii = std::string("SELECT '") + "\xc3\xa9" + "'";
+    for (const char *cs : {"utf8mb4", "latin1", "gb2312", "ujis", "euc_kr", ""}) {
+      if (read_only_violation("select", clean_nonascii.data(), clean_nonascii.size(), 80411, cs) != nullptr ||
+          read_only_violation("select", clean_nonascii.data(), clean_nonascii.size(), 80411) != nullptr) {
+        std::printf("FAIL clean non-ASCII string wrongly denied for charset %s\n", cs); ++failures;
+      }
+    }
+    // Unsafe charset must also refuse non-ASCII DML/write statements via normal read_only paths,
+    // and charset_has_backslash_trail negatives:
+    if (charset_has_backslash_trail("gb2312") || charset_has_backslash_trail("utf8mb4") ||
+        charset_has_backslash_trail("latin1") || charset_has_backslash_trail("")) {
+      std::printf("FAIL safe charset reported backslash trail\n"); ++failures;
+    }
+    if (!charset_text_scan_unsafe("gbk", gbk_payload.data(), gbk_payload.size()) ||
+        charset_text_scan_unsafe("gbk", "SELECT 1", 8) ||
+        charset_text_scan_unsafe("utf8mb4", gbk_payload.data(), gbk_payload.size())) {
+      std::printf("FAIL charset_text_scan_unsafe predicate mismatch\n"); ++failures;
     }
   }
 

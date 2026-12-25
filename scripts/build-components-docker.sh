@@ -4,10 +4,12 @@
 # 26.x, and with BUILD_ENDPOINT=ON component_mcp (MySQL 26.10+), which is built inside the
 # server tree because it links MySQL Router's HTTP libraries.
 #
-# Usage: [BUILD_ENDPOINT=ON] [DOCKER_PLATFORM=linux/arm64] \
+# Usage: [BUILD_ENDPOINT=ON] [MCP_GUARD_TEST_HOOKS=ON] [DOCKER_PLATFORM=linux/arm64] \
 #          scripts/build-components-docker.sh <mysql-tag> [out-dir]
 #   e.g. scripts/build-components-docker.sh mysql-8.4.11 dist/mcp-8.4.11
 #        BUILD_ENDPOINT=ON scripts/build-components-docker.sh mysql-26.10.0 dist/mcp-26.10.0
+# MCP_GUARD_TEST_HOOKS=ON (test builds only; default OFF) builds component_mcp_guard with the
+# test-only kill-identity mismatch fault-injection sysvar. Never enable for release artifacts.
 # Output in out-dir: component_mcp_guard.so, mcp_guard.json, component_mcp_session_probe.so,
 # and component_mcp.so and mcp.json with BUILD_ENDPOINT=ON. The MySQL source tree is kept in
 # mysql-server-<tag>/ for reuse (configured per architecture in bld-<arch>/).
@@ -21,13 +23,18 @@ case "$(printf '%s' "${BUILD_ENDPOINT:-OFF}" | tr '[:lower:]' '[:upper:]')" in
   1 | ON | YES | TRUE | Y) BUILD_ENDPOINT=ON ;;
   *) BUILD_ENDPOINT=OFF ;;
 esac
+case "$(printf '%s' "${MCP_GUARD_TEST_HOOKS:-OFF}" | tr '[:lower:]' '[:upper:]')" in
+  1 | ON | YES | TRUE | Y) TEST_HOOKS=ON ;;
+  *) TEST_HOOKS=OFF ;;
+esac
 
-echo "==> Building the MCP components for $MYSQL_TAG (component_mcp: $BUILD_ENDPOINT)"
+echo "==> Building the MCP components for $MYSQL_TAG (component_mcp: $BUILD_ENDPOINT, test hooks: $TEST_HOOKS)"
 
 docker run --rm \
   ${DOCKER_PLATFORM:+--platform "$DOCKER_PLATFORM"} \
   -v "$REPO_ROOT:/workspace:rw" -w /workspace \
   -e MYSQL_TAG="$MYSQL_TAG" -e OUTPUT_DIR="$OUTPUT_DIR" -e BUILD_ENDPOINT="$BUILD_ENDPOINT" \
+  -e TEST_HOOKS="$TEST_HOOKS" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   oraclelinux:9 bash -c '
     set -euo pipefail
@@ -79,6 +86,7 @@ docker run --rm \
     rm -rf "$BUILD"
     cmake -S /workspace -B "$BUILD" \
       -DCMAKE_C_COMPILER=$TS/gcc -DCMAKE_CXX_COMPILER=$TS/g++ -DCMAKE_BUILD_TYPE=Release \
+      -DMCP_GUARD_TEST_HOOKS="$TEST_HOOKS" \
       -DMYSQL_SOURCE_DIR="$MYSQL_SRC" -DMYSQL_BUILD_DIR="$MYSQL_BLD" >/dev/null
     cmake --build "$BUILD" -j"$(nproc)"
 

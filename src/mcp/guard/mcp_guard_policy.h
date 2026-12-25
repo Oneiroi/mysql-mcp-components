@@ -89,8 +89,8 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       // Only /*! ... */ is executable on Oracle MySQL. /*M! ... */ is an ordinary
       // comment (char 2 is 'M', never '!', so sql_lex.cc consume_comment skips it
       // to the first '*/' with no version gating at any server_version). Treating it
-      // as code let fake tokens inside it (AS performance_schema / WHERE) forge the
-      // ps_alias carve-out and disarm table_start for a following PFS table.
+      // as code let fake tokens inside it (WHERE / CTE syntax) disarm table_start or
+      // forge CTE scope for a following unqualified PFS table.
       const bool exec = i + 2 < n && s[i + 2] == '!';
       if (exec) {
         // MySQL version_str rule (sql_lex.cc MY_LEX_LONG_COMMENT, identical across
@@ -105,7 +105,8 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
         // between). 7+ digit runs follow the same 5-digit rule (9999999 -> version
         // 99999 skipped on 80411; 1234567 -> version 12345 executes body '67...'), all
         // live-verified on 8.4.11. Over-scanning skipped bodies is NOT fail-closed:
-        // leaked tokens can forge ps_alias/CTE state and hide outer PFS reads.
+        // leaked tokens can forge CTE scope or disarm table_start and hide outer
+        // unqualified PFS reads (qualified names never depend on that state).
         const size_t digits_start = i + 3;
         size_t p = digits_start;
         while (p < n && s[p] >= '0' && s[p] <= '9') ++p;
@@ -334,9 +335,34 @@ inline bool hides_table_reads(std::string_view cmd, const char *query, size_t le
 // The file-read scan runs for EVERY command read_only_command admits, not a list of them:
 // any allowed statement can evaluate an expression (KILL's thread id, a HANDLER READ's
 // WHERE, a CALL argument, a SET or DO expression), and a list drifts. The scan is cheap.
+// Client charsets in which 0x5C ('\\') can be the trail byte of a multibyte
+// character (live-verified on 8.4.11 for all five; gb2312/ujis/euc_kr/latin1/utf8mb4
+// cannot). Under these charsets a byte-wise lexer that treats 0x5C as an escape can
+// lose a closing quote and hide SQL the server executes (e.g. LOAD_FILE).
+inline bool charset_has_backslash_trail(std::string_view cs) {
+  return ieq(cs, "gbk") || ieq(cs, "gb18030") || ieq(cs, "big5") ||
+         ieq(cs, "sjis") || ieq(cs, "cp932");
+}
+
+inline bool has_non_ascii_bytes(const char *s, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if (static_cast<unsigned char>(s[i]) >= 0x80) return true;
+  return false;
+}
+
+// True when a byte-wise SQL text scan cannot be trusted for this session statement:
+// the client charset has 0x5C trail bytes and the statement contains non-ASCII bytes.
+// Pure-ASCII statements contain no multibyte lead byte and lex identically.
+inline bool charset_text_scan_unsafe(std::string_view client_charset, const char *query,
+                                     size_t len) {
+  return charset_has_backslash_trail(client_charset) && has_non_ascii_bytes(query, len);
+}
+
 inline const char *read_only_violation(std::string_view cmd, const char *query, size_t len,
-                                       unsigned long server_version = 0) {
+                                       unsigned long server_version = 0,
+                                       std::string_view client_charset = {}) {
   if (!read_only_command(cmd)) return "mcp.read_only";
+  if (charset_text_scan_unsafe(client_charset, query, len)) return "mcp.read_only";
   for (bool escapes : {true, false})
     for (bool ansi : {false, true}) {
       const std::vector<Token> t = tokenize(query, len, escapes, ansi, server_version);
@@ -600,20 +626,11 @@ inline bool identifier_is(const Token &t, std::string_view name) {
 //     table in an earlier body.
 //   - Scopes belong to their frame: a CTE declared inside a subquery is invisible
 //     outside it, and an inner WITH shadows an outer name. Scopes pop with their frame.
-//   - A qualified reference (schema.table) never resolves to a CTE; the qualified
-//     branch of pfs_history_tokens fails closed on performance_schema qualifiers
-//     unless the query block aliases performance_schema (see ps_alias_in_scope).
-//
-// The alias carve-out (ps_alias_in_scope) is a separate scope chain: one node per
-// query block (statement root, subquery, CTE body), with kTable/kExpr frames inheriting
-// the enclosing query block's id. A node is flagged when performance_schema appears as
-// a table alias in that block, explicit (FROM t AS performance_schema) or implicit
-// (FROM t performance_schema). Popped scopes stay in the node vector so the post-pass
-// can still read them; a parent node always precedes its children, so one forward pass
-// over the vector folds each node with its ancestors' flags — then every token reads
-// its query block's folded flag in O(1). This is what lets a column reference
-// qualified by an alias named performance_schema stay allowed while an unaliased
-// performance_schema.table reference is denied (fail closed).
+//   - A qualified reference (schema.table) never resolves to a CTE. The qualified
+//     branch of pfs_history_tokens fails closed unconditionally on non-allow-listed
+//     performance_schema.X names (X not on pfs_table_allowed), with no position
+//     condition and no table-alias exemption. table_start and CTE scope below serve
+//     the unqualified branch (and other policy consumers of scan_context).
 //
 // Cost: one visit per token, O(1) state work per token (stack push/pop amortized), so
 // the comma/table context is strictly O(n). CTE membership is computed only for
@@ -623,9 +640,6 @@ inline bool identifier_is(const Token &t, std::string_view name) {
 struct ScanCtx {
   std::vector<uint8_t> table_start;
   std::vector<uint8_t> cte_visible;
-  // Token i sits in a query block whose table list (or an enclosing query block's)
-  // aliases performance_schema.
-  std::vector<uint8_t> ps_alias_in_scope;
 };
 
 namespace scan_detail {
@@ -643,8 +657,6 @@ struct ScanFrame {
   bool cte_body_added = false;  // body frame: its name already joined the scope
   std::string cte_pending;      // CTE name whose body is open / being added
   size_t scope_mark = 0;        // scopes.size() at frame creation, for pop cleanup
-  int scope_id = 0;             // this frame's query-block node in the alias scope chain
-  bool after_table_as = false;  // AS in a table-list position: the next identifier is an alias
   bool in_join_cond = false;    // inside an ON join condition within kClTableList
 };
 
@@ -685,6 +697,24 @@ inline std::string_view ident_spelling(const Token &tk) {
   return tk.orig.empty() ? std::string_view(tk.text) : std::string_view(tk.orig);
 }
 
+// FROM in SHOW [FULL] TABLES FROM <db> or SHOW TABLE STATUS FROM <db> introduces a
+// database operand (sql_yacc.yy opt_db: from_or_in ident), not a table reference.
+inline bool is_show_db_from(const std::vector<Token> &t, size_t stmt_start, size_t from_pos) {
+  if (stmt_start >= t.size() || !kw_is(t[stmt_start], "SHOW")) return false;
+  if (from_pos == stmt_start + 2) return kw_is(t[stmt_start + 1], "TABLES");
+  if (from_pos == stmt_start + 3)
+    return (kw_is(t[stmt_start + 1], "FULL") && kw_is(t[stmt_start + 2], "TABLES")) ||
+           (kw_is(t[stmt_start + 1], "TABLE") && kw_is(t[stmt_start + 2], "STATUS"));
+  return false;
+}
+
+// TABLE in SHOW TABLE STATUS (SHOW TABLE_SYM STATUS_SYM): STATUS is a keyword, not a
+// table factor, so TABLE here must not arm expect_factor either.
+inline bool is_show_table_status_table(const std::vector<Token> &t, size_t stmt_start, size_t pos) {
+  return pos == stmt_start + 1 && stmt_start < t.size() && kw_is(t[stmt_start], "SHOW") &&
+         pos + 1 < t.size() && kw_is(t[pos + 1], "STATUS");
+}
+
 // DML write modifiers (LC-4): LOW_PRIORITY / HIGH_PRIORITY / IGNORE / DELAYED may
 // sit between the DML keyword and the target table. Unquoted keywords only, so a
 // backquoted `ignore` table name is never mistaken for one.
@@ -719,21 +749,11 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
   std::vector<ScanFrame> frames;
   frames.reserve(16);
   std::vector<std::vector<std::string>> scopes;
-  // Alias scope chain (see ScanCtx::ps_alias_in_scope): one node per query block;
-  // popped scopes stay readable for the post-pass, and a parent's id is always less
-  // than its child's, so one forward pass folds each node with its ancestors.
-  struct ScopeNode {
-    int parent = -1;
-    bool ps_alias = false;
-  };
-  std::vector<ScopeNode> scope_nodes;
-  scope_nodes.push_back(ScopeNode{});  // statement-level scope (root)
-  std::vector<int> tok_scope(t.size(), 0);
-  frames.push_back(ScanFrame{});  // statement-level frame (scope_id 0)
-  // The previous token ends a table factor, so an identifier here could be an
-  // implicit alias (FROM t performance_schema). Keywords that cannot end a factor
-  // are excluded (cannot_precede_alias); everything else (an identifier, a closing
-  // paren) can.
+  frames.push_back(ScanFrame{});  // statement-level frame
+  // True when the previous token can end a table factor (an identifier, a backquoted
+  // name or a closing paren; clause keywords excluded via cannot_precede_alias).
+  // Used by the VALUES(...) clause rule to distinguish a join condition's VALUES()
+  // function from a parenthesized table factor.
   const auto factor_end_before = [&t](size_t k) {
     if (k == 0) return false;
     const Token &prev = t[k - 1];
@@ -742,19 +762,12 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
     return !cannot_precede_alias(prev);
   };
   size_t i = 0;
+  size_t stmt_start = 0;
   while (i < t.size()) {
     const Token &tk = t[i];
+    if (tk.kind == Token::kPunct && tk.text == ";") stmt_start = i + 1;
     ScanFrame &f = frames.back();
-    tok_scope[i] = f.scope_id;
     const bool dotted_i = dotted_at(t, i);
-    // R3: read and immediately clear the alias latch — the identifier right after a
-    // table-list AS is the alias, whatever kind of token it is.
-    const bool was_after_table_as = f.after_table_as;
-    f.after_table_as = false;
-
-    // Explicit alias (R3): FROM t AS performance_schema (word or backquoted).
-    if (!dotted_i && was_after_table_as && identifier_is(tk, "performance_schema"))
-      scope_nodes[f.scope_id].ps_alias = true;
 
     // --- CTE definition parsing (clause frames only; a dotted word is an identifier) ---
     if (!dotted_i && f.kind == ScanFrame::kClause && f.cte != ScanFrame::kCteNone) {
@@ -786,9 +799,6 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
           bf.cte_pending = f.cte_pending;
           bf.cte_body_added = f.cte_recursive;
           bf.scope_mark = scopes.size();
-          const int parent_scope = f.scope_id;
-          scope_nodes.push_back(ScopeNode{parent_scope, false});
-          bf.scope_id = static_cast<int>(scope_nodes.size()) - 1;  // the body is a query block
           if (f.cte_recursive && !scopes.empty())
             scopes.back().push_back(f.cte_pending);  // recursion: self visible in body
           // Set the parent's state BEFORE the push: push_back may reallocate the
@@ -825,28 +835,22 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
           if (i + 1 < t.size() && kw_is(t[i + 1], "OJ")) {
             nf.kind = ScanFrame::kTable;
             nf.expect_factor = true;
-            nf.scope_id = f.scope_id;
             frames.push_back(nf);
             i += 2;
             continue;
           }
           nf.kind = ScanFrame::kExpr;
-          nf.scope_id = f.scope_id;
           frames.push_back(nf);
           ++i;
           continue;
         }
         if (is_subq) {
           nf.kind = ScanFrame::kClause;
-          scope_nodes.push_back(ScopeNode{f.scope_id, false});
-          nf.scope_id = static_cast<int>(scope_nodes.size()) - 1;
         } else if (f.expect_factor) {
           nf.kind = ScanFrame::kTable;
           nf.expect_factor = true;
-          nf.scope_id = f.scope_id;
         } else {
           nf.kind = ScanFrame::kExpr;
-          nf.scope_id = f.scope_id;
         }
         frames.push_back(nf);
         ++i;
@@ -882,20 +886,14 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
     }
 
     // --- identifier / word ---
-    // LC-7: set operators inside parenthesized query expressions open a query block.
-    // The converted frame gets a NEW child scope node (R2): reusing the inherited
-    // parent id would let an alias declared in the set-op's right branch (… UNION
-    // SELECT … FROM t AS performance_schema) mark the OUTER query block's node and
-    // leak the carve-out outward.
+    // LC-7: set operators inside parenthesized query expressions open a query block:
+    // convert kTable/kExpr to a kClause frame so table-list commas inside the set-op
+    // branches still arm table factors.
     if (!dotted_i && (kw_is(tk, "UNION") || kw_is(tk, "EXCEPT") || kw_is(tk, "INTERSECT")) &&
         (f.kind == ScanFrame::kTable || f.kind == ScanFrame::kExpr)) {
-      scope_nodes.push_back(ScopeNode{f.scope_id, false});
-      const int sid = static_cast<int>(scope_nodes.size()) - 1;
       f.kind = ScanFrame::kClause;
       f.clause = ScanFrame::kClExpr;
       f.expect_factor = false;
-      f.scope_id = sid;
-      tok_scope[i] = sid;
     }
 
     // LC-4: DML modifiers immediately after UPDATE/INSERT/REPLACE/DELETE (or chained)
@@ -919,17 +917,6 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
       ctx.table_start[i] = 1;
       f.expect_factor = false;
     }
-
-    // Implicit alias (R3): performance_schema with no AS after a completed table
-    // factor (FROM t performance_schema, FROM (SELECT …) performance_schema). Only
-    // in a table position, only when the token did not just consume a table factor
-    // and the previous token can end one; a false positive here is benign because
-    // the carve-out still requires a non-table-position, non-3-part reference.
-    if (!dotted_i && !ctx.table_start[i] && identifier_is(tk, "performance_schema") &&
-        (f.kind == ScanFrame::kTable ||
-         (f.kind == ScanFrame::kClause && f.clause == ScanFrame::kClTableList)) &&
-        factor_end_before(i))
-      scope_nodes[f.scope_id].ps_alias = true;
 
     // CTE visibility (F4): computed only for candidate table-start identifiers — the
     // only place it is consumed — so long SELECT lists stay linear. Only an
@@ -1004,7 +991,12 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
         // armed, and a following TABLE (LOAD DATA ... INTO TABLE) re-arms the list.
         f.clause = ScanFrame::kClExpr;
         f.expect_factor = true;
-      } else if (kw_is(tk, "FROM") || kw_is(tk, "UPDATE") || kw_is(tk, "TABLE") ||
+      } else if (kw_is(tk, "FROM") && is_show_db_from(t, stmt_start, i)) {
+        f.clause = ScanFrame::kClExpr;
+        f.expect_factor = false;
+        f.in_join_cond = false;
+      } else if (kw_is(tk, "FROM") || kw_is(tk, "UPDATE") ||
+                 (kw_is(tk, "TABLE") && !is_show_table_status_table(t, stmt_start, i)) ||
                  kw_is(tk, "JOIN") ||
                  // HANDLER and TRUNCATE are nonreserved keywords (ident_keyword in
                  // sql_yacc.yy): valid column aliases (SELECT 1 AS truncate, 2 or
@@ -1035,12 +1027,6 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
       } else if (kw_is(tk, "SELECT")) {
         f.clause = ScanFrame::kClSelect;
         f.expect_factor = false;
-      } else if (kw_is(tk, "AS")) {
-        // R3: the alias latch is set only in a table-list position with no factor
-        // pending (FROM t AS …), never in a SELECT list (SELECT 1 AS performance_schema
-        // is a column alias) and never right after a table keyword.
-        if ((f.clause == ScanFrame::kClTableList) && !f.expect_factor)
-          f.after_table_as = true;
       } else if (kw_is(tk, "ON") || kw_is(tk, "USING")) {
         // A join condition: expression follows, but a comma at this level still
         // separates tables (the grammar's table_reference_list continues after ON).
@@ -1082,15 +1068,13 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
         // reserved keywords (never unquoted table/alias identifiers — live-verified
         // 1064 on AS order / AS limit) and never occur on plain table join factors.
         // Convert to kClause kClExpr (LC-7 pattern without scope churn: kClExpr never
-        // sets after_table_as, implicit alias or expect_factor on parens): commas in
+        // sets table_start or expect_factor on parens): commas in
         // ORDER BY a, b or LIMIT 0, 1 stay expression commas, subquery '(' via is_subq
         // still scans inner tables, and parent frame's table-list clause is untouched
         // so after outer ')' pop a table-list comma still arms real outer tables.
         f.kind = ScanFrame::kClause;
         f.clause = ScanFrame::kClExpr;
         f.expect_factor = false;
-      } else if (kw_is(tk, "AS")) {
-        if (!f.expect_factor) f.after_table_as = true;  // (SELECT …) t AS performance_schema
       } else if (kw_is(tk, "JOIN") || kw_is(tk, "STRAIGHT_JOIN")) {
         f.expect_factor = true;
       } else if (kw_is(tk, "ON") || kw_is(tk, "USING")) {
@@ -1099,17 +1083,6 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
     }
     ++i;
   }
-  // Fold the scope chain (O(S)): a parent id is always less than its child's, so one
-  // forward pass ORs each node with its ancestors' flags, then every token reads its
-  // query block's folded flag in O(1) (O(n) total).
-  std::vector<uint8_t> chain(scope_nodes.size(), 0);
-  for (size_t sidx = 0; sidx < scope_nodes.size(); ++sidx)
-    chain[sidx] = static_cast<uint8_t>(
-        scope_nodes[sidx].ps_alias ||
-        (scope_nodes[sidx].parent >= 0 && chain[scope_nodes[sidx].parent]));
-  ctx.ps_alias_in_scope.assign(t.size(), 0);
-  for (size_t k = 0; k < t.size(); ++k)
-    ctx.ps_alias_in_scope[k] = chain[tok_scope[k]];
   return ctx;
 }
 
@@ -1122,19 +1095,13 @@ inline bool pfs_history_tokens(const std::vector<Token> &t, std::string_view cur
       continue;
     const bool qualified = i > 0 && t[i - 1].kind == Token::kPunct && t[i - 1].text == ".";
     if (qualified) {
-      // schema.table: denied fail-closed when the schema is performance_schema and the
-      // table is not on the allow-list, unless the qualifier is provably a table alias
-      // named performance_schema in this query block (F3): an alias qualifying a column
-      // (SELECT performance_schema.VARIABLE_NAME FROM ... AS performance_schema) reads
-      // no Performance Schema table. A real table-position qualifier (table_start), a
-      // three-part reference (performance_schema.table.column — never exempted, even
-      // with the alias in scope) or no in-scope alias at all all deny.
-      if (i >= 2 && identifier_is(t[i - 2], "performance_schema")) {
-        const bool three_part = i + 1 < t.size() &&
-                                t[i + 1].kind == Token::kPunct && t[i + 1].text == ".";
-        if (ctx.table_start[i - 2] || three_part || !ctx.ps_alias_in_scope[i - 2])
-          return true;
-      }
+      // Qualified reference: performance_schema.X with X not on the allow-list
+      // (pfs_table_allowed checked above on t[i]) is denied fail closed unconditionally.
+      // Two-part names are never restricted to table positions and never exempted by a
+      // table alias named performance_schema; this deliberately also refuses a
+      // schema-qualified column spelling performance_schema.col (and 3-part names with
+      // a non-allow-listed middle name) rather than tracking positions or aliases.
+      if (i >= 2 && identifier_is(t[i - 2], "performance_schema")) return true;
       continue;
     }
     // Unqualified: an identifier followed by '.' is a schema qualifier (its table is
@@ -1146,8 +1113,10 @@ inline bool pfs_history_tokens(const std::vector<Token> &t, std::string_view cur
     if (i + 1 < t.size() && t[i + 1].kind == Token::kPunct && t[i + 1].text == ".") continue;
     if (identifier_is(t[i], "performance_schema") || identifier_is(t[i], "mysql") ||
         identifier_is(t[i], "sys") || identifier_is(t[i], "information_schema") ||
-        scan_detail::kw_is(t[i], "LATERAL") || scan_detail::kw_is(t[i], "JSON_TABLE"))
-      continue;  // LATERAL / JSON_TABLE introduce derived data, not a PFS base table (unquoted keywords)
+        scan_detail::kw_is(t[i], "LATERAL") || scan_detail::kw_is(t[i], "JSON_TABLE") ||
+        scan_detail::kw_is(t[i], "DUAL"))
+      continue;  // LATERAL / JSON_TABLE introduce derived data, and unquoted DUAL is MySQL's
+                 // pseudo-table (from_tables: DUAL_SYM); backquoted `DUAL` is a table name
     if (t[i].kind == Token::kWord && !t[i].text.empty() && t[i].text[0] == '@')
       continue;  // user variable (@n, @@...) — not a table, even right after INTO or FROM
     if (!ctx.table_start[i]) continue;

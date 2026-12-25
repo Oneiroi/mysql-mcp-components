@@ -59,6 +59,7 @@ jobs:
       - name: Build component_mcp_guard
         env:
           MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MCP_GUARD_TEST_HOOKS: "ON"
         run: |
           scripts/build-components-docker.sh "mysql-$MYSQL_VERSION" "dist/mcp-$MYSQL_VERSION"
           test -f "dist/mcp-$MYSQL_VERSION/component_mcp_guard.so"

@@ -41,6 +41,7 @@
 #include <mysql/components/services/audit_api_connection_service.h>
 #include <mysql/components/services/audit_api_message_service.h>
 #include <mysql/components/services/dynamic_privilege.h>
+#include <mysql/components/services/defs/mysql_string_defs.h>
 #include <mysql/components/services/log_builtins.h>
 #include <mysql/components/services/mysql_current_thread_reader.h>
 #include <mysql/components/services/mysql_command_services.h>
@@ -200,6 +201,11 @@ bool opt_enabled = true;
 bool opt_read_only = true;
 bool opt_deny_system_schemas = true;
 bool opt_log_denials = true;
+#ifdef MCP_GUARD_TEST_HOOKS
+// Test-only fault injection for the kill-identity mismatch branch (CMake option
+// MCP_GUARD_TEST_HOOKS, default OFF — absent from published release builds).
+bool opt_test_kill_mismatch = false;
+#endif
 unsigned long opt_max_execution_time_ms = 0;  // 0: no floor
 unsigned long opt_tool_calls_history_size = 1000;  // rows of performance_schema.mcp_tool_calls
 char *opt_allowed_schemas = nullptr;  // server-managed (PLUGIN_VAR_MEMALLOC)
@@ -251,6 +257,9 @@ const BoolVar kBoolVars[kBoolVarCount] = {
 };
 
 bool bool_registered[kBoolVarCount] = {};
+#ifdef MCP_GUARD_TEST_HOOKS
+bool test_mismatch_registered = false;
+#endif
 bool allowed_registered = false;
 bool time_registered = false;
 bool history_registered = false;
@@ -289,6 +298,15 @@ bool unregister_sysvars() {
     else
       history_registered = false;
   }
+#ifdef MCP_GUARD_TEST_HOOKS
+  if (test_mismatch_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_kill_identity_mismatch"))
+      failed = true;
+    else
+      test_mismatch_registered = false;
+  }
+#endif
   return failed;
 }
 
@@ -387,6 +405,18 @@ bool register_sysvars() {
       return true;
     history_registered = true;
   }
+#ifdef MCP_GUARD_TEST_HOOKS
+  {
+    BOOL_CHECK_ARG(bool) test_arg;
+    test_arg.def_val = false;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_kill_identity_mismatch", PLUGIN_VAR_BOOL | PLUGIN_VAR_RQCMDARG,
+            "Test only: force kill-identity mismatch so KILL QUERY is refused", nullptr,
+            nullptr, &test_arg, &opt_test_kill_mismatch))
+      return true;
+    test_mismatch_registered = true;
+  }
+#endif
   // A persisted or command-line value is stored without the update callback: parse it.
   set_allowed_schemas(opt_allowed_schemas);
   return false;
@@ -603,6 +633,13 @@ class StatementWatchdog {
     // one, so the KILL only takes effect on an exact match.
     const std::string account = e.user + "@" + e.host;
     tls_kill_account = &account;
+#ifdef MCP_GUARD_TEST_HOOKS
+    std::string test_wrong_account;
+    if (opt_test_kill_mismatch) {
+      test_wrong_account = "mismatch-" + account;
+      tls_kill_account = &test_wrong_account;
+    }
+#endif
     tls_kill_identity_rejected = false;
     const std::string sql = "KILL QUERY " + std::to_string(e.connection_id);
     const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
@@ -995,6 +1032,19 @@ bool session_schema(MYSQL_THD thd, std::string *schema) {
   return true;
 }
 
+// Session character_set_client name: THD::charset() is variables.character_set_client
+// (sql_class.h) and the "query_charset" THD attribute writes a mysql_cstring_with_length
+// struct pointing at cs->csname (static storage — do NOT call string_factory->destroy).
+bool session_client_charset(MYSQL_THD thd, std::string *charset) {
+  mysql_cstring_with_length value{nullptr, 0};
+  if (thd == nullptr ||
+      mysql_service_mysql_thd_attributes->get(thd, "query_charset", &value) ||
+      value.str == nullptr || value.length == 0)
+    return false;
+  charset->assign(value.str, value.length);
+  return true;
+}
+
 // Emits a refusal as an audit message (MYSQL_AUDIT_MESSAGE_INTERNAL, component
 // "mcp_guard", producer "component_mcp_guard"), for audit log consumers.
 void audit_denial(const char *option, unsigned long long connection_id, const SessionState *state,
@@ -1312,16 +1362,25 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   // F5: the watchdog's internal kill session runs its KILL QUERY even while admission
   // is closed; the identity gate above is unaffected and still runs first.
   if (!opt_enabled && !tls_watchdog_internal) return refuse("mcp.enabled");
-  if (opt_read_only) {
-    const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id);
-    if (why != nullptr) return refuse(why);
-  }
-  if (opt_deny_system_schemas) {
-    std::string schema;
-    const bool schema_known = session_schema(thd, &schema);
-    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
-                                     case_insensitive_names))
-      return refuse("mcp.deny_system_schemas");
+  if (opt_read_only || opt_deny_system_schemas) {
+    std::string client_charset;
+    const bool charset_known = session_client_charset(thd, &client_charset);
+    if (opt_read_only) {
+      if (!charset_known) return refuse("mcp.read_only");
+      const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id,
+                                                       client_charset);
+      if (why != nullptr) return refuse(why);
+    }
+    if (opt_deny_system_schemas) {
+      if (!charset_known ||
+          mcp_guard::charset_text_scan_unsafe(client_charset, query, len))
+        return refuse("mcp.deny_system_schemas");
+      std::string schema;
+      const bool schema_known = session_schema(thd, &schema);
+      if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
+                                       case_insensitive_names))
+        return refuse("mcp.deny_system_schemas");
+    }
   }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
