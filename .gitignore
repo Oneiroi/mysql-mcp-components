@@ -7,3 +7,5 @@ mysql-asan/
 component_mcp_guard-*.so
 out/
 __pycache__/
+# Local agent setup guide (not shipped; owner uses CLAUDE.md)
+/AGENTS.md

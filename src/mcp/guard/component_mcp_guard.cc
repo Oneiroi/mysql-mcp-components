@@ -38,6 +38,7 @@
 #include <mysql/components/service_implementation.h>
 #include <mysql/components/services/component_status_var_service.h>
 #include <mysql/components/services/component_sys_var_service.h>
+#include <mysql/components/services/audit_api_connection_service.h>
 #include <mysql/components/services/audit_api_message_service.h>
 #include <mysql/components/services/dynamic_privilege.h>
 #include <mysql/components/services/log_builtins.h>
@@ -82,6 +83,8 @@
 #include <vector>
 
 #include "mcp_guard_policy.h"
+// In-tree layout of MYSQL_H for the session THD (same access as component_mcp_session_probe).
+#include "sql/server_component/mysql_command_services_imp.h"
 
 REQUIRES_SERVICE_PLACEHOLDER(dynamic_privilege_register);
 REQUIRES_SERVICE_PLACEHOLDER(global_grants_check);
@@ -113,6 +116,7 @@ REQUIRES_SERVICE_PLACEHOLDER(log_builtins);
 REQUIRES_SERVICE_PLACEHOLDER(log_builtins_string);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_security_context_options);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_audit_api_message);
+REQUIRES_SERVICE_PLACEHOLDER(mysql_audit_api_connection);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_table_v1);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_column_string_v2);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_column_bigint_v1);
@@ -308,6 +312,37 @@ void read_lower_case_table_names() {
     case_insensitive_names = !(len == 1 && static_cast<const char *>(p)[0] == '0');
 }
 
+// Running server version as MYSQL_VERSION_ID (read once at init from read-only global
+// sysvar version — immutable for the mysqld lifetime). mcp_guard_init refuses to load
+// if it cannot be read or parsed (passing 0 to tokenize would tokenize server-skipped
+// bodies whose tokens could forge ps_alias/CTE exemptions for outer tables).
+unsigned long running_version_id = 0;
+
+bool read_running_server_version_id() {
+  char buf[128] = {0};
+  void *p = buf;
+  size_t len = sizeof(buf) - 1;
+  // get_variable() is deprecated in 9.x in favour of mysql_system_variable_reader, which
+  // 8.4 LTS does not have; it is still provided by every supported server.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const bool err = mysql_service_component_sys_variable_register->get_variable(
+      "mysql_server", "version", &p, &len);
+#pragma GCC diagnostic pop
+  if (err || p == nullptr || len == 0) {
+    running_version_id = 0;
+    return false;
+  }
+  const unsigned long id =
+      mcp_guard::parse_server_version_id(static_cast<const char *>(p), len);
+  if (id == 0) {
+    running_version_id = 0;
+    return false;
+  }
+  running_version_id = id;
+  return true;
+}
+
 bool register_sysvars() {
   for (size_t i = 0; i < kBoolVarCount; ++i) {
     BOOL_CHECK_ARG(bool) arg;
@@ -385,6 +420,25 @@ bool status_registered = false;
 // one — fail closed, before the KILL runs. Null on every other thread.
 thread_local const std::string *tls_kill_account = nullptr;
 thread_local bool tls_kill_identity_rejected = false;
+
+// Watchdog-internal kill-session marker (CodeRabbit F5). While mcp.enabled=OFF (an
+// operator's containment switch) the guard refuses new MCP statements; without an
+// exemption the kill switch would silently disable cancellation of already-admitted
+// work: the watchdog's kill session would be refused at connect and its KILL QUERY
+// refused as a statement, and the worker would retry every tick forever. The flag is
+// set only on the watchdog thread, scoped by RAII around the ENTIRE kill_query
+// operation (before connect, restored after close on every exit path, preserving the
+// previous value), and exempts only that internal session from the two !opt_enabled
+// refusal points (connection and query callbacks). The tls_kill_account
+// effective-account identity gate, the KILL target restrictions and ordinary client
+// sessions are unaffected. The table-access callback needs no exemption: KILL QUERY
+// raises no table-access event (audited).
+thread_local bool tls_watchdog_internal = false;
+struct WatchdogInternalScope {
+  bool prev;
+  WatchdogInternalScope() : prev(tls_watchdog_internal) { tls_watchdog_internal = true; }
+  ~WatchdogInternalScope() { tls_watchdog_internal = prev; }
+};
 
 // MySQL's max_execution_time covers only top-level read-only SELECT statements. Watch every
 // top-level MCP statement so the same floor also stops DO, stored-program calls and lock waits.
@@ -511,7 +565,17 @@ class StatementWatchdog {
         .message("mcp_guard: watchdog: MCP connection %llu: %s", connection_id, what.c_str());
   }
 
+  // The session THD behind a command-service handle (set by connect).
+  static MYSQL_THD session_thd(MYSQL_H h) {
+    auto *handle = reinterpret_cast<Mysql_handle *>(h);
+    return handle == nullptr || handle->mysql == nullptr ? nullptr
+                                                         : static_cast<MYSQL_THD>(handle->mysql->thd);
+  }
+
   static KillResult kill_query(const Entry &e) {
+    // F5: RAII-scoped over the whole operation — set before connect, restored after
+    // close on every early return, previous value preserved.
+    WatchdogInternalScope wscope;
     MYSQL_H h = nullptr;
     if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return KillResult::kRetry;
     if (mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_PROTOCOL, "local") ||
@@ -521,9 +585,22 @@ class StatementWatchdog {
       mysql_service_mysql_command_factory->close(h);
       return KillResult::kRetry;
     }
-    // Fail closed: the query callback (same thread, valid THD while the command
-    // runs) refuses the statement unless the kill session's effective account is
-    // exactly the registered one, so the KILL only takes effect on an exact match.
+    // Command-service sessions start unaudited (Srv_session sets m_audited=false), so an
+    // unannounced session's KILL raises NO statement event and the query callback's
+    // identity gate below would never run. Emit CONNECT to turn auditing on (and
+    // DISCONNECT before close on every path out of an announced session); fail closed
+    // (retry without running KILL) if the session cannot be announced to the guard.
+    MYSQL_THD kthd = session_thd(h);
+    if (kthd == nullptr || mysql_service_mysql_audit_api_connection == nullptr ||
+        mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_CONNECT) != 0) {
+      if (kthd != nullptr && mysql_service_mysql_audit_api_connection != nullptr)
+        mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
+      mysql_service_mysql_command_factory->close(h);
+      return KillResult::kRetry;
+    }
+    // Fail closed: the query callback (on this thread while the command runs) refuses the
+    // statement unless the kill session's effective account is exactly the registered
+    // one, so the KILL only takes effect on an exact match.
     const std::string account = e.user + "@" + e.host;
     tls_kill_account = &account;
     tls_kill_identity_rejected = false;
@@ -541,9 +618,12 @@ class StatementWatchdog {
       // error through its own context (sql_error), not through the client library's
       // mysql_errno, which stays 0 (checked against the 8.4.11 source:
       // csi_advanced_command routes errors to the consumer's Dom_ctx). Match the
-      // message as well as the number.
+      // message as well as the number. Use the returned pointer (sql_error copies
+      // into the caller's buffer on 8.4-26.10 and sets msg_ptr to it).
       mysql_service_mysql_command_error_info->sql_error(h, &msg_ptr);
     }
+    const std::string err_msg = msg_ptr != nullptr ? msg_ptr : "";
+    mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
     mysql_service_mysql_command_factory->close(h);
     if (id_rejected) {
       log_watchdog(e.connection_id,
@@ -551,9 +631,9 @@ class StatementWatchdog {
                    "refused before it ran; statement left running");
       return KillResult::kPermanent;
     }
-    if (sent || err == 1094 || std::strstr(msg, "Unknown thread id") != nullptr)
+    if (sent || err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
       return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
-    if (err == 1095 || std::strstr(msg, "not owner of thread") != nullptr) {
+    if (err == 1095 || std::strstr(err_msg.c_str(), "not owner of thread") != nullptr) {
       // "You are not owner of thread" (1095): MySQL checks KILL against the target's
       // LOGIN user. A proxy-authenticated session (login: the proxy user, effective:
       // the MCP account) can never be killed by the impersonated account, so retrying
@@ -562,7 +642,7 @@ class StatementWatchdog {
       log_watchdog(e.connection_id,
                    std::string("KILL QUERY denied (error 1095): the target session's login "
                                "user is not the registered account (proxy authentication?): ") +
-                       msg + "; statement left running");
+                       err_msg + "; statement left running");
       return KillResult::kPermanent;
     }
     return KillResult::kRetry;
@@ -1096,7 +1176,9 @@ bool Event_tracking_connection_implementation::callback(
     case EVENT_TRACKING_CONNECTION_CHANGE_USER: {
       if (data->status != 0) return false;  // failed login: nothing to track
       const bool mcp = thd_has_grant(thd, kMcpUser) && !thd_has_grant(thd, kMcpAdmin);
-      if (mcp && !opt_enabled) {
+      // F5: the watchdog's internal kill session is exempt from the admission switch;
+      // ordinary MCP sessions are refused exactly as before.
+      if (mcp && !opt_enabled && !tls_watchdog_internal) {
         mark_session(thd, false);  // refused: no disconnect event follows
         return deny("mcp.enabled", statements_denied, data->connection_id, "connection refused");
       }
@@ -1227,25 +1309,29 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     }
     return r;
   };
-  if (!opt_enabled) return refuse("mcp.enabled");
+  // F5: the watchdog's internal kill session runs its KILL QUERY even while admission
+  // is closed; the identity gate above is unaffected and still runs first.
+  if (!opt_enabled && !tls_watchdog_internal) return refuse("mcp.enabled");
   if (opt_read_only) {
-    const char *why = mcp_guard::read_only_violation(cmd, query, len);
+    const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id);
     if (why != nullptr) return refuse(why);
   }
   if (opt_deny_system_schemas) {
     std::string schema;
     const bool schema_known = session_schema(thd, &schema);
-    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known))
+    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
+                                     case_insensitive_names))
       return refuse("mcp.deny_system_schemas");
   }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
   if (opt_deny_system_schemas || current_allowed_schemas()->restrict) {
-    if (mcp_guard::hides_table_reads(cmd, query, len))
+    if (mcp_guard::hides_table_reads(cmd, query, len, running_version_id))
       return refuse(current_allowed_schemas()->restrict ? "mcp.allowed_schemas"
                                                         : "mcp.deny_system_schemas");
   }
-  const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms);
+  const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms,
+                                                    running_version_id);
   if (why != nullptr) return refuse(why);
   if (data->event_subclass == EVENT_TRACKING_QUERY_START && state->nesting == 1 &&
       state->watch_ticket == 0)
@@ -1356,6 +1442,10 @@ mysql_service_status_t mcp_guard_init() {
     return 1;
   }
   read_lower_case_table_names();
+  if (!read_running_server_version_id()) {
+    mcp_guard_deinit();
+    return 1;
+  }
   if (!statement_watchdog.start()) {
     // The watchdog thread could not be created: fail the component's init cleanly rather
     // than let std::thread's exception escape into mysqld.
@@ -1402,6 +1492,7 @@ REQUIRES_SERVICE(dynamic_privilege_register), REQUIRES_SERVICE(global_grants_che
     REQUIRES_SERVICE(mysql_string_factory), REQUIRES_SERVICE(mysql_string_converter),
     REQUIRES_SERVICE(log_builtins), REQUIRES_SERVICE(log_builtins_string),
     REQUIRES_SERVICE(mysql_security_context_options), REQUIRES_SERVICE(mysql_audit_api_message),
+    REQUIRES_SERVICE(mysql_audit_api_connection),
     REQUIRES_SERVICE(pfs_plugin_table_v1), REQUIRES_SERVICE(pfs_plugin_column_string_v2),
     REQUIRES_SERVICE(pfs_plugin_column_bigint_v1),
     REQUIRES_SERVICE(pfs_plugin_column_timestamp_v2),

@@ -21,8 +21,9 @@ using namespace mcp_guard;
 
 static int failures = 0;
 
-static void expect_ro(const char *cmd, const char *sql, bool denied) {
-  const char *why = read_only_violation(cmd, sql, std::strlen(sql));
+static void expect_ro(const char *cmd, const char *sql, bool denied,
+                      unsigned long server_version = 0) {
+  const char *why = read_only_violation(cmd, sql, std::strlen(sql), server_version);
   if ((why != nullptr) != denied) {
     std::printf("FAIL read_only %-10s %-60s want %s\n", cmd, sql, denied ? "deny" : "allow");
     ++failures;
@@ -45,8 +46,12 @@ static void expect_hidden(const char *cmd, const char *sql, bool hidden) {
   }
 }
 
-static void expect_pfs(const char *sql, const char *schema, bool schema_known, bool denied) {
-  if (reads_pfs_history(sql, std::strlen(sql), schema, schema_known) != denied) {
+// server_version defaults to 0: every executable-comment body stays code (the
+// conservative reading the production guard no longer needs — it passes MYSQL_VERSION_ID).
+static void expect_pfs(const char *sql, const char *schema, bool schema_known, bool denied,
+                       unsigned long server_version = 0, bool case_insensitive_cte = false) {
+  if (reads_pfs_history(sql, std::strlen(sql), schema, schema_known, server_version,
+                        case_insensitive_cte) != denied) {
     std::printf("FAIL PFS history %-70s want %s\n", sql, denied ? "deny" : "allow");
     ++failures;
   }
@@ -110,7 +115,12 @@ int main() {
   expect_ro("ha_open", "HANDLER ht OPEN", false);
   expect_ro("select", "SELECT '\\', LOAD_FILE('/etc/hostname') -- '", true);
   expect_ro("select", "SELECT * FROM t /*!80000 FOR UPDATE */", true);
-  expect_ro("select", "SELECT * FROM t /*M! FOR UPDATE */", true);
+  // MariaDB /*M! ... */ is an ordinary comment on Oracle MySQL: the server ignores the
+  // body (live-verified on 8.4.11), so neither FOR UPDATE nor INTO OUTFILE inside it runs.
+  expect_ro("select", "SELECT * FROM t /*M! FOR UPDATE */", false);
+  expect_ro("select", "SELECT * FROM t /*M! INTO OUTFILE '/tmp/x' */", false);
+  expect_ro("select", "SELECT * FROM t /*M! FOR UPDATE */ FOR UPDATE", true);
+  expect_ro("select", "SELECT * FROM t /*M! x */ WHERE x = LOAD_FILE('/etc/hostname')", true);
   expect_ro("set_option", "SET GLOBAL read_only = 0", true);
   expect_ro("set_option", "SET PERSIST max_connections = 10", true);
   expect_ro("set_option", "SET @@global.read_only = 0", true);
@@ -346,6 +356,142 @@ int main() {
   expect_pfs("SELECT * FROM d1.t STRAIGHT_JOIN events_statements_current ON 1 = 1", "performance_schema", true, true);
   expect_pfs("SELECT * FROM d1.t STRAIGHT_JOIN global_status ON 1 = 1", "performance_schema", true, false);
 
+  // --- CodeRabbit round 2, F2b: parenthesized table factors -------------------------------
+  // A parenthesized table factor is a table reference (live-verified on 8.4.11 via
+  // single_table_parens); a scalar paren or a function-call argument is not.
+  expect_pfs("SELECT SQL_TEXT FROM (events_statements_history_long)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((events_statements_history_long))", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (d1.t JOIN events_statements_current ON 1 = 1)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t g, (events_statements_history_long)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t g, (SELECT 1) x, events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT (events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d",
+             "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d",
+             "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t WHERE (events_statements_current)", "d1", true, false);
+  // Keywords are case-insensitive (the tokenizer upper-cases words): lowercase and
+  // mixed-case statements classify identically (manager review).
+  expect_pfs("select sql_text from (events_statements_history_long)", "performance_schema", true, true);
+  expect_pfs("SeLeCt * FrOm d1.t StRaIgHt_JoIn events_statements_current On 1 = 1", "performance_schema", true, true);
+  expect_pfs("select 1, events_statements_x", "performance_schema", true, false);
+  expect_pfs("with c as (select 1 as n) select n from c", "performance_schema", true, false);
+
+  // --- F2a comma context: ON vs WHERE vs SELECT-list vs statement shapes -------------------
+  expect_pfs("SELECT * FROM d1.t JOIN d2.t2 ON d1.x = d2.y, events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t WHERE x = 1 AND y IN (2, events_statements_x)", "performance_schema", true, false);
+  expect_pfs("UPDATE events_statements_current SET a = 1, b = 2", "performance_schema", true, true);
+  expect_pfs("INSERT INTO events_statements_current SELECT 1, 2 FROM d1.t", "performance_schema", true, true);
+  expect_pfs("DELETE FROM events_statements_current", "performance_schema", true, true);
+  expect_pfs("ALTER TABLE events_statements_current ADD COLUMN i INT", "performance_schema", true, true);
+  expect_pfs("DROP TABLE events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t UNION SELECT * FROM events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT 1 UNION SELECT 2, events_statements_x", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM (SELECT 1) d JOIN events_statements_current ON 1 = 1", "performance_schema", true, true);
+  // Long lists: 5,000 items each. The forward pass is O(n) with no per-comma rescan;
+  // classification stays correct at scale (a select-list tail alias is allowed, a
+  // table-list tail is denied).
+  {
+    std::string long_sel = "SELECT ";
+    for (int k = 0; k < 5000; ++k) {
+      if (k) long_sel += ", ";
+      long_sel += "1";
+    }
+    long_sel += ", events_statements_x FROM d1.t";
+    expect_pfs(long_sel.c_str(), "performance_schema", true, false);
+    std::string long_tbl = "SELECT * FROM d1.t";
+    for (int k = 0; k < 5000; ++k) long_tbl += ", d" + std::to_string(k) + ".t";
+    long_tbl += ", events_statements_current";
+    expect_pfs(long_tbl.c_str(), "performance_schema", true, true);
+  }
+  // Chunk-1 compatibility correction: INTO arms the immediate reference candidate (the
+  // old classifier treated an identifier right after INTO as a table position) but a
+  // comma after it is a variable-list comma, not a table-list comma.
+  {
+    const char *q = "SELECT a INTO @x, events_statements_x FROM d1.t";
+    std::vector<Token> tk = tokenize(q, std::strlen(q));
+    ScanCtx ctx = scan_context(tk);
+    size_t ix = 0, iev = 0;
+    for (size_t k = 0; k < tk.size(); ++k) {
+      if (tk[k].text == "@X") ix = k;
+      if (ieq(tk[k].text, "EVENTS_STATEMENTS_X")) iev = k;
+    }
+    if (!ctx.table_start[ix] || ctx.table_start[iev]) {
+      std::printf("FAIL INTO variable-list comma classification\n");
+      ++failures;
+    }
+  }
+  // INTO still arms the immediate candidate: OUTFILE right after INTO is a
+  // table-position identifier (denied under a PFS current schema, as the old
+  // classifier denied it), and INSERT INTO a restricted table still denies.
+  expect_pfs("SELECT * FROM d1.t INTO OUTFILE '/tmp/x'", "performance_schema", true, true);
+  expect_pfs("INSERT INTO events_statements_current (i) SELECT 1 FROM d1.t", "performance_schema", true, true);
+
+  // --- F3: schema-qualified column vs table alias named like the schema ---------------------
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status AS performance_schema",
+             "performance_schema", true, false);
+  expect_pfs("SELECT `performance_schema`.VARIABLE_NAME FROM performance_schema.global_status AS `performance_schema`",
+             "performance_schema", true, false);
+  expect_pfs("SELECT performance_schema.events_statements_current FROM d1.t AS performance_schema",
+             "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t AS performance_schema, performance_schema.threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (performance_schema.events_statements_current)", "performance_schema", true, true);
+
+  // --- F4: CTE resolution (grammar live-verified on 8.4.11) ----------------------------------
+  expect_pfs("WITH c AS (SELECT 1 AS n) SELECT n FROM c", "performance_schema", true, false);
+  expect_pfs("WITH c AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM c",
+             "performance_schema", true, true);
+  expect_pfs("WITH c(a, b) AS (SELECT 1, 2) SELECT * FROM c", "performance_schema", true, false);
+  expect_pfs("WITH a AS (SELECT 1) SELECT * FROM a", "performance_schema", true, false);
+  expect_pfs("WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b", "performance_schema", true, false);
+  // A later CTE is not visible inside an earlier body: that body reads the PHYSICAL
+  // table (live-verified: a later CTE does not shadow a physical table in an earlier body).
+  expect_pfs("WITH a AS (SELECT * FROM events_statements_current), b AS (SELECT 1) SELECT * FROM b",
+             "performance_schema", true, true);
+  expect_pfs("WITH a AS (SELECT n FROM b), b AS (SELECT 2 AS n) SELECT n FROM a", "performance_schema", true, true);
+  // A non-recursive CTE's self-name in its own body resolves to the physical table
+  // (live-verified): it must stay denied.
+  expect_pfs("WITH events_statements_history_long AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM events_statements_history_long",
+             "performance_schema", true, true);
+  // A RECURSIVE CTE's self-reference IS the CTE (live-verified): allowed.
+  expect_pfs("WITH RECURSIVE events_statements_history_long(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM events_statements_history_long WHERE n < 2) SELECT n FROM events_statements_history_long",
+             "performance_schema", true, false);
+  // A restricted-name CTE with a CLEAN body: the outer unqualified reference resolves
+  // to the CTE (live-verified on 8.4.11), so the physical table is never read: allowed.
+  // (The denied cases above are the traps: a non-recursive self-name INSIDE the body,
+  // and a later CTE not yet visible to an earlier body, both read the physical table.)
+  expect_pfs("WITH events_statements_history_long AS (SELECT 1 AS n) SELECT n FROM events_statements_history_long",
+             "performance_schema", true, false);
+  // Deeply nested regression (use-after-free guard): the CTE body's frame push lands
+  // exactly at the frames vector's reserve boundary (16 frames -> realloc), so the
+  // parent frame reference must not be used across the push. Classification is verified
+  // in both directions at depth: a clean body is allowed, a restricted physical read
+  // inside the body is denied.
+  {
+    std::string deep = "SELECT * FROM ";
+    for (int k = 0; k < 14; ++k) deep += "(SELECT * FROM ";
+    deep += "(WITH c AS (SELECT 1) SELECT n FROM c) a0";
+    for (int k = 14; k >= 1; --k) deep += ") a" + std::to_string(k);
+    expect_pfs(deep.c_str(), "performance_schema", true, false);
+    std::string deep2 = "SELECT * FROM ";
+    for (int k = 0; k < 14; ++k) deep2 += "(SELECT * FROM ";
+    deep2 += "(WITH c AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM c) a0";
+    for (int k = 14; k >= 1; --k) deep2 += ") a" + std::to_string(k);
+    expect_pfs(deep2.c_str(), "performance_schema", true, true);
+  }
+  // Nested scopes and shadowing (live-verified).
+  expect_pfs("WITH c AS (SELECT 1 AS n) SELECT * FROM (WITH c AS (SELECT 2 AS n) SELECT n FROM c) d",
+             "performance_schema", true, false);
+  expect_pfs("WITH c AS (SELECT 1 AS n) SELECT * FROM (SELECT n FROM c) d", "performance_schema", true, false);
+  // Scope exit: a CTE declared inside a subquery is invisible outside it (scanner-level
+  // case; the server would also fail on the out-of-scope name).
+  expect_pfs("SELECT * FROM (WITH c AS (SELECT 1) SELECT n FROM c) d WHERE EXISTS (SELECT 1 FROM c)",
+             "performance_schema", true, true);
+  // A qualified reference never resolves to a CTE: schema.table is a physical read.
+  expect_pfs("WITH c AS (SELECT 1) SELECT * FROM performance_schema.c", "performance_schema", true, true);
+  // Restricted-name CTE collision: the earlier body reads the physical table.
+  expect_pfs("WITH a AS (SELECT * FROM events_statements_current), events_statements_current AS (SELECT 1) SELECT * FROM a",
+             "performance_schema", true, true);
+
   // Table reads without table access events (subqueries in SET, DO, CALL, SHOW; CHECK and
   // CHECKSUM TABLE) are refused under the schema rules.
   expect_hidden("set_option", "SET @x = (SELECT MAX(i) FROM d2.t)", true);
@@ -370,6 +516,713 @@ int main() {
   expect_hidden("select", "SELECT (SELECT 1 FROM d2.t)", false);  // SELECT raises table events
   // A string that ends differently under NO_BACKSLASH_ESCAPES hides no subquery from the scan.
   expect_hidden("set_option", "SET @x = '\\', @y = (SELECT 1) -- '", true);
+
+  // --- LC-2: index hints with FOR ORDER BY / FOR GROUP BY ---------------------------------
+  // The hint's FOR ORDER BY / FOR GROUP BY must not drop the table-list comma state: the
+  // table after the hint's index list is still a table reference. Qualified and
+  // unqualified under a PFS current schema (the unqualified form exercises table_start
+  // directly, so a fail-closed qualified denial cannot mask a broken state machine).
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR ORDER BY (i), performance_schema.events_statements_history_long", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR GROUP BY (i), performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t FORCE KEY FOR ORDER BY (i), performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t IGNORE INDEX FOR GROUP BY (i), performance_schema.threads", "d1", true, true);
+  // Empty index list: live-accepted by 8.4.11 on both an indexed and an index-less table.
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR ORDER BY (), performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR ORDER BY (i), performance_schema.global_status", "d1", true, false);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR ORDER BY (i), threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR GROUP BY (i), events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR ORDER BY (i), global_status", "performance_schema", true, false);
+  // FOR JOIN scope: consume FOR JOIN after INDEX/KEY so the parenthesized index list is
+  // not read as table factors; a comma after the hint still starts a table reference.
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR JOIN (i)", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t USE KEY FOR JOIN (d1_t_i_idx)", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t FORCE KEY FOR JOIN (idx_a, idx_b)", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t IGNORE INDEX FOR JOIN (threads)", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR JOIN (threads)", "", false, false);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR JOIN (i), performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR JOIN (i), threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t FORCE KEY FOR JOIN (i), events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t IGNORE INDEX FOR JOIN (), performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t USE INDEX FOR JOIN (i), global_status", "performance_schema", true, false);
+
+  // --- Index-hint FOR scopes inside parenthesized table factors (kTable frames) -----------
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (events_statements_history_long))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads))", "", false, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (events_statements_history_long))", "", false, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE KEY FOR JOIN (threads, events_statements_history_long))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t FORCE INDEX FOR JOIN (threads))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t FORCE KEY FOR JOIN (threads))", "", false, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t IGNORE INDEX FOR JOIN (threads))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t IGNORE KEY FOR JOIN (events_statements_history_long))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR ORDER BY (threads))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR GROUP BY (threads))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR ORDER BY (threads))", "", false, false);
+  expect_pfs("SELECT COUNT(*) FROM ((d1.t USE INDEX FOR JOIN (threads)))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM ((d1.t FORCE KEY FOR GROUP BY (events_statements_history_long)))", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads), global_status)", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), global_status", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (`threads`)), `global_status`", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), performance_schema.global_status", "d1", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), threads", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), threads", "", false, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), performance_schema.events_statements_history_long", "d1", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads), threads)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads), events_statements_history_long)", "", false, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads), performance_schema.threads)", "d1", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR ORDER BY (threads), threads)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR GROUP BY (i)), events_statements_history_long", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM ((d1.t USE INDEX FOR JOIN (threads)), threads)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads)), `threads`", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads) JOIN threads ON 1=1)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (threads) JOIN performance_schema.threads ON 1=1)", "d1", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t JOIN threads ON d1.t.i = threads.THREAD_ID)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t FORCE KEY FOR JOIN (events_statements_current)), events_statements_current", "performance_schema", true, true);
+  // --- LC-4: INSERT / REPLACE / TRUNCATE arm the table factor; write modifiers skip it -----
+  expect_pfs("TRUNCATE performance_schema.events_statements_history", "d1", true, true);
+  expect_pfs("TRUNCATE TABLE performance_schema.events_statements_history", "d1", true, true);
+  expect_pfs("UPDATE IGNORE performance_schema.setup_consumers SET enabled = 1", "d1", true, true);
+  expect_pfs("UPDATE LOW_PRIORITY IGNORE performance_schema.setup_consumers SET enabled = 1", "d1", true, true);
+  expect_pfs("INSERT performance_schema.setup_actors VALUES ('x','%','%','YES','YES')", "d1", true, true);
+  expect_pfs("INSERT LOW_PRIORITY performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  expect_pfs("INSERT HIGH_PRIORITY performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  expect_pfs("INSERT DELAYED performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  expect_pfs("INSERT IGNORE performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  expect_pfs("REPLACE performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  expect_pfs("REPLACE LOW_PRIORITY INTO performance_schema.setup_actors VALUES (1)", "d1", true, true);
+  // Unqualified under a PFS current schema (table_start exercised directly).
+  expect_pfs("TRUNCATE threads", "performance_schema", true, true);
+  expect_pfs("TRUNCATE TABLE threads", "performance_schema", true, true);
+  expect_pfs("UPDATE IGNORE threads SET a = 1", "performance_schema", true, true);
+  expect_pfs("INSERT LOW_PRIORITY INTO threads VALUES (1)", "performance_schema", true, true);
+  // R1: INTO / TABLE never consume the armed factor themselves, so an allow-listed target
+  // under a PFS current schema is not falsely refused.
+  expect_pfs("INSERT INTO global_status VALUES (1)", "performance_schema", true, false);
+  expect_pfs("TRUNCATE TABLE global_status", "performance_schema", true, false);
+  expect_pfs("INSERT LOW_PRIORITY INTO global_status VALUES (1)", "performance_schema", true, false);
+  expect_pfs("INSERT LOW_PRIORITY INTO performance_schema.global_status VALUES (1)", "performance_schema", true, false);
+  // A backquoted `ignore` is a table name, not a write modifier; a modifier NOT after a
+  // DML keyword does not disarm the next table-list comma.
+  expect_pfs("UPDATE `ignore` SET i = 1", "d1", true, false);
+  expect_pfs("SELECT * FROM delayed, threads", "performance_schema", true, true);
+
+  // --- DML keywords vs scalar functions REPLACE()/INSERT()/TRUNCATE() -----------
+  // Scalar calls are expressions, not table factors: parens stay kExpr, arguments
+  // are column/expr refs (never table_start), and FROM after them stays clean.
+  expect_pfs("SELECT REPLACE(VARIABLE_NAME, 'a', 'b') FROM global_status LIMIT 1", "performance_schema", true, false);
+  expect_pfs("SELECT REPLACE(VARIABLE_NAME, 'a', 'b') FROM global_status LIMIT 1", "d1", false, false);
+  expect_pfs("SELECT REPLACE (VARIABLE_NAME, 'a', 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT REPLACE /*c*/ (VARIABLE_NAME, 'a', 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT INSERT('abcdef', 2, 3, 'XY') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT TRUNCATE(123.456, 2) FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT TRUNCATE(123.456, 2) FROM global_status", "", false, false);
+  expect_pfs("SELECT REPLACE(threads, 'a', 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT REPLACE('x', events_statements_history_long, 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT REPLACE('x', threads, 'b') FROM global_status", "d1", false, false);
+  expect_pfs("SELECT INSERT(threads, 1, 2, 'x') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT TRUNCATE(events_statements_history_long, 2) FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT d1.REPLACE(threads, 'a', 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT `REPLACE`(threads, 'a', 'b') FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT `INSERT`(threads, 1, 2, 'x'), `TRUNCATE`(1.2, 1) FROM global_status", "", false, false);
+  expect_pfs("SELECT VARIABLE_NAME FROM global_status WHERE REPLACE(VARIABLE_VALUE, 'x', 'y') <> '' AND TRUNCATE(1.5, 0) = 1", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM global_status WHERE INSERT(VARIABLE_NAME, 1, 1, 'a') <> ''", "", false, false);
+  expect_pfs("SELECT REPLACE(x, 'a', 'b') FROM (SELECT VARIABLE_NAME AS x FROM global_status) dt", "performance_schema", true, false);
+  // Real DML on PFS tables still denies (with and without INTO, modifiers, TABLE).
+  expect_pfs("INSERT INTO threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("INSERT threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("INSERT LOW_PRIORITY IGNORE threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("INSERT INTO events_statements_history_long VALUES (1)", "", false, true);
+  expect_pfs("REPLACE INTO threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("REPLACE threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("REPLACE LOW_PRIORITY INTO performance_schema.threads VALUES (1)", "d1", true, true);
+  expect_pfs("TRUNCATE threads", "performance_schema", true, true);
+  expect_pfs("TRUNCATE TABLE threads", "performance_schema", true, true);
+  expect_pfs("INSERT INTO threads SELECT REPLACE(VARIABLE_NAME,'a','b') FROM global_status", "performance_schema", true, true);
+  expect_pfs("INSERT INTO performance_schema.setup_actors VALUES (REPLACE('a','b','c'), '%', '%', 'YES', 'YES')", "d1", true, true);
+  // Real restricted tables after FROM/comma or qualified inside function args still deny.
+  expect_pfs("SELECT REPLACE(x, 'a', 'b') FROM global_status, threads", "performance_schema", true, true);
+  expect_pfs("SELECT REPLACE(x, 'a', 'b') FROM global_status, events_statements_history_long", "d1", false, true);
+  expect_pfs("SELECT TRUNCATE(x, 1) FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT REPLACE(performance_schema.threads, 'a', 'b') FROM global_status", "d1", true, true);
+  expect_pfs("SELECT TRUNCATE(performance_schema.events_statements_current, 1) FROM global_status", "d1", true, true);
+  expect_pfs("SELECT REPLACE('a','b','c'); TRUNCATE threads", "performance_schema", true, true);
+
+  // --- F1: MariaDB /*M! bodies must not forge ps_alias or disarm table_start -------
+  // Exact brokered bypass payload: pre-fix ALLOW (deny=false), must now deny.
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", false, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M!80000 d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M!999999 d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", true, true);
+  // Unqualified outer restricted table after fake WHERE: also denied (pre-fix allowed).
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ threads", "", false, true);
+  // Digits inside /*M! must not trigger version gating even with server_version=80411.
+  expect_pfs("SELECT /*M!80000 AS x */ 1 FROM performance_schema.threads", "d1", true, true);
+  // Bodies with keywords (SELECT/JOIN/INSERT/TRUNCATE/CTE/comma) must not mutate outer context.
+  expect_pfs("SELECT /*M! SELECT 'a' JOIN threads ON 1=1; INSERT INTO threads VALUES (1) */ VARIABLE_NAME FROM performance_schema.global_status", "performance_schema", true, false);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*M! SELECT 1; TRUNCATE threads; JOIN x ON 1=1 */ performance_schema.threads", "d1", true, true);
+  expect_pfs("WITH x AS (SELECT 1) /*M! , threads AS (SELECT 1) */ SELECT * FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM /*M! (SELECT 1) AS performance_schema */ performance_schema.threads", "d1", true, true);
+  // Unclosed /*M! swallows to EOF like the server (which rejects unclosed comment): no crash.
+  expect_pfs("SELECT 1 FROM /*M! AS performance_schema WHERE performance_schema.threads", "d1", true, false);
+  // Real table alias carve-out still works, including inside MySQL /*! ... */ bodies.
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status AS performance_schema /*M! WHERE */", "performance_schema", true, false);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, false);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status /*!80000 AS performance_schema */", "d1", true, false, 80411);
+  expect_pfs("SELECT 1 FROM d1.t /*!80000 WHERE */ JOIN performance_schema.threads ON 1=1", "d1", true, true);
+
+  // --- F2: nonreserved TRUNCATE / HANDLER as column aliases vs statement DML ------
+  expect_pfs("SELECT 1 AS truncate, 2", "performance_schema", true, false);
+  expect_pfs("SELECT 1 AS truncate, 2", "d1", false, false);
+  expect_pfs("SELECT 1 truncate, 2", "performance_schema", true, false);
+  expect_pfs("SELECT 1 AS truncate, VARIABLE_NAME FROM global_status LIMIT 1", "performance_schema", true, false);
+  expect_pfs("SELECT 1 truncate, VARIABLE_NAME FROM global_status LIMIT 1", "", false, false);
+  expect_pfs("SELECT 1 AS handler, 2", "performance_schema", true, false);
+  expect_pfs("SELECT 1 handler, 2", "d1", false, false);
+  expect_pfs("SELECT 1 AS handler, VARIABLE_NAME FROM global_status LIMIT 1", "performance_schema", true, false);
+  expect_pfs("SELECT TRUNCATE(123.456, 2) AS truncate, 2 FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT 1 AS `truncate`, VARIABLE_NAME FROM global_status", "", false, false);
+  expect_pfs("WITH truncate AS (SELECT 1 AS x) SELECT x FROM truncate", "performance_schema", true, false);
+  // Real DML / HANDLER targets at statement start or after ';' still deny.
+  expect_pfs("TRUNCATE threads", "", false, true);
+  expect_pfs("TRUNCATE TABLE threads", "performance_schema", true, true);
+  expect_pfs("TRUNCATE `threads`", "performance_schema", true, true);
+  expect_pfs("TRUNCATE performance_schema.threads", "d1", true, true);
+  expect_pfs("USE performance_schema; TRUNCATE threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1; TRUNCATE TABLE events_statements_history_long", "", false, true);
+  expect_pfs("SELECT 1;   /*c*/ TRUNCATE threads", "performance_schema", true, true);
+  expect_pfs("HANDLER threads OPEN", "performance_schema", true, true);
+  expect_pfs("HANDLER events_statements_current OPEN", "", false, true);
+  expect_pfs("SELECT 1; HANDLER threads READ FIRST", "performance_schema", true, true);
+  // Real tables after FROM/comma are still table positions even with alias keywords around.
+  expect_pfs("SELECT 1 AS truncate FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1 truncate FROM global_status, events_statements_history_long", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t AS handler, threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1 AS truncate FROM performance_schema.threads", "d1", true, true);
+
+  // --- STRAIGHT_JOIN: select option vs join operator -------------------------
+  // Select-option STRAIGHT_JOIN must not arm expect_factor or switch kClSelect out
+  // (pre-fix marked '*' followed by FROM or select-list identifier as table_start).
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM global_status", "d1", false, false);
+  expect_pfs("SELECT STRAIGHT_JOIN VARIABLE_NAME FROM global_status WHERE VARIABLE_NAME='Uptime'", "", false, false);
+  expect_pfs("SELECT STRAIGHT_JOIN i FROM d1.t", "d1", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM d1.t", "d1", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN i FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN COUNT(i) FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT DISTINCT STRAIGHT_JOIN * FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN DISTINCT * FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN HIGH_PRIORITY * FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT ALL STRAIGHT_JOIN VARIABLE_NAME FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT COUNT(*) FROM (SELECT STRAIGHT_JOIN * FROM global_status LIMIT 1) dt", "performance_schema", true, false);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM global_status STRAIGHT_JOIN d1.t ON 1=1", "performance_schema", true, false);
+  // Restricted PFS tables are STILL denied in STRAIGHT_JOIN queries (both after FROM
+  // and as join targets; events_statements_current is NOT on pfs_table_allowed).
+  expect_pfs("SELECT * FROM events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM events_statements_current", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM threads", "", false, true);
+  expect_pfs("SELECT STRAIGHT_JOIN i FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT DISTINCT STRAIGHT_JOIN * FROM events_statements_history_long", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM global_status, threads", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM global_status, events_statements_history_long", "d1", false, true);
+  expect_pfs("SELECT STRAIGHT_JOIN COUNT(*) FROM d1.t a STRAIGHT_JOIN threads b ON 1=1", "performance_schema", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN COUNT(*) FROM d1.t a STRAIGHT_JOIN events_statements_history_long b", "", false, true);
+  expect_pfs("SELECT * FROM d1.t a STRAIGHT_JOIN performance_schema.threads b ON 1=1", "d1", true, true);
+  expect_pfs("SELECT COUNT(*) FROM threads STRAIGHT_JOIN global_status ON 1=1", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t a STRAIGHT_JOIN threads b ON 1=1)", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM (d1.t a STRAIGHT_JOIN performance_schema.threads b ON 1=1)", "d1", true, true);
+  expect_pfs("SELECT STRAIGHT_JOIN * FROM threads AS performance_schema", "performance_schema", true, true);
+
+  // --- LC-5: { OJ ... } outer-join braces ---------------------------------------------------
+  expect_pfs("SELECT * FROM { OJ performance_schema.events_statements_history_long }", "d1", true, true);
+  expect_pfs("SELECT * FROM { oj d1.t LEFT OUTER JOIN performance_schema.threads ON 1=0 }", "d1", true, true);
+  expect_pfs("SELECT * FROM { OJ (SELECT 1 AS x) a LEFT OUTER JOIN (SELECT 1 AS y) b ON a.x=b.y }, performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM { OJ global_status LEFT OUTER JOIN performance_schema.global_variables ON 1=1 }", "performance_schema", true, false);
+  // Unqualified under a PFS current schema.
+  expect_pfs("SELECT * FROM { OJ threads }", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM { OJ global_status }", "performance_schema", true, false);
+  // A non-OJ brace opens an expression frame; the identifier after it is still a table
+  // position in the enclosing table list (fail closed).
+  expect_pfs("SELECT * FROM {foo} performance_schema.threads", "d1", true, true);
+
+  // --- LC-6: a dotted word is an identifier, never a clause keyword -------------------------
+  expect_pfs("SELECT * FROM (SELECT 1 AS `order`) a JOIN d1.t b ON a.order = 1, performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT a.with FROM performance_schema.threads JOIN (SELECT 1 AS `with`) a ON 1=0", "d1", true, true);
+  expect_pfs("SELECT * FROM d1.t WHERE t.from = 1 AND t.join = 2, performance_schema.threads", "d1", true, true);
+  // Unqualified under a PFS current schema: a comma after an ON condition is still a
+  // table-list comma (the grammar's table_reference_list continues after ON), and the
+  // dotted keywords inside the condition must not corrupt that state. t.order is the
+  // discriminating one: ORDER is a kClExpr keyword, so without the !dotted_i guard the
+  // dotted a.order would switch the frame to kClExpr, the comma would stop arming, and
+  // the unqualified tail would be ALLOWED (a fail-open the qualified branch cannot show).
+  expect_pfs("SELECT * FROM d1.t JOIN d2.t2 ON t.order = 1, threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t JOIN d2.t2 ON t.where = 1, threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t JOIN d2.t2 ON t.order = 1, global_status", "performance_schema", true, false);
+  // Positive: dotted keywords in expression position never disturb the state machine.
+  expect_pfs("SELECT a.order FROM d1.t WHERE a.order = 1", "d1", true, false);
+  expect_pfs("UPDATE IGNORE d1.t SET i = 1", "d1", true, false);
+
+  // --- LC-7: parenthesized UNION / EXCEPT / INTERSECT open a query block --------------------
+  expect_pfs("SELECT * FROM ((SELECT 1) UNION SELECT THREAD_ID FROM performance_schema.threads LIMIT 1) u", "d1", true, true);
+  expect_pfs("WHERE x IN ((SELECT 1) UNION SELECT THREAD_ID FROM performance_schema.threads)", "d1", true, true);
+  expect_pfs("SELECT THREAD_ID FROM ((SELECT 1) UNION SELECT THREAD_ID FROM threads LIMIT 1) u", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1) EXCEPT SELECT THREAD_ID FROM performance_schema.threads) u", "d1", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1) INTERSECT SELECT THREAD_ID FROM performance_schema.threads) u", "d1", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1) a UNION ALL SELECT SQL_TEXT FROM performance_schema.events_statements_history u", "d1", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1) a UNION ALL SELECT 1 FROM d1.t u", "d1", true, false);
+
+  // --- LC-3: version-gated executable comments (server_version supplied) --------------------
+  // The body's qualified performance_schema reference makes each pair distinguishable under
+  // the fail-closed qualified branch, not just the unqualified one.
+  expect_pfs("SELECT /*!999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);  // skipped -> allow
+  expect_pfs("SELECT /*!999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, true, 0);       // tokenized -> deny
+  // /*M! is never an executable comment on MySQL regardless of digits or server_version:
+  // body skipped in both readings, outer FROM d1.t remains the only table reference.
+  expect_pfs("SELECT /*M!999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);
+  expect_pfs("SELECT /*M!999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 0);
+  expect_pfs("SELECT /*M!80000 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 0);
+  // 80000 <= 80411: the body executes on the server, so it is code at any server_version.
+  expect_pfs("SELECT 1 FROM d1.t /*!80000 JOIN performance_schema.events_stages_current */", "d1", true, true, 80411);
+  // 6-digit marker equal to the server version executes (live-verified on 8.4.11: the body ran).
+  expect_pfs("SELECT /*!080411 performance_schema.threads */ 1 FROM d1.t", "d1", true, true, 80411);
+  expect_pfs("SELECT /*!080412 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);  // 80412 > 80411 -> skipped
+  // 7+ digit markers follow the SAME 5-digit version rule (sql_lex.cc version_str):
+  // 6th digit joins version only if ASCII space follows it; else version = first 5 digits.
+  // For 9999999 version is 99999 (> 80411 -> server skips whole body; live-verified 8.4.11:
+  // SELECT 1 /*!9999999 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */
+  // returned single row 1). Over-scanning this skipped body is NOT fail-closed: leaked
+  // tokens can forge ps_alias/CTE state. At server_version=0 we never skip (read_only and
+  // default callers) so the 9999999 body is still scanned and denied below.
+  expect_pfs("SELECT /*!9999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);
+  expect_pfs("SELECT /*!9999999 performance_schema.threads */ 1 FROM d1.t", "d1", true, true, 0);
+
+  // --- F3/R2/R3: the performance_schema table-alias carve-out, scope-faithful ---------------
+  // Explicit AS, implicit and backquoted aliases qualify a column: no PFS table is read.
+  expect_pfs("SELECT performance_schema.threads FROM d1.t AS performance_schema WHERE x = 1", "d1", true, false);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM performance_schema.global_status performance_schema", "performance_schema", true, false);
+  expect_pfs("SELECT performance_schema.VARIABLE_NAME FROM global_status `performance_schema`", "performance_schema", true, false);
+  // A correlated outer alias stays visible inside a subquery (with and without an inner FROM).
+  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE (SELECT performance_schema.events_statements_current) = 777", "d1", true, false);
+  expect_pfs("SELECT * FROM d1.t AS performance_schema WHERE EXISTS (SELECT 1 FROM d1.u WHERE u.i = performance_schema.i)", "d1", true, false);
+  // An inner subquery's alias does NOT leak outward.
+  expect_pfs("SELECT performance_schema.threads FROM (SELECT 1 AS z FROM d1.u AS performance_schema) x", "d1", true, true);
+  // A CTE body's alias does NOT leak outside the body.
+  expect_pfs("WITH c AS (SELECT 1 FROM d1.t AS performance_schema) SELECT performance_schema.threads FROM d1.u", "d1", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1 FROM d1.t AS performance_schema) d1, performance_schema.threads", "d1", true, true);
+  // LC-7 right-branch alias does NOT leak outward (R2: the converted frame gets a NEW child
+  // scope node, so the right branch's alias marks only its own query block).
+  expect_pfs("SELECT performance_schema.threads FROM d1.t WHERE (SELECT 1) IN ((SELECT 1) UNION SELECT 1 FROM d1.u AS performance_schema)", "d1", true, true);
+  // A comma-position qualifier is a real table reference even with the alias in scope.
+  expect_pfs("SELECT performance_schema.events_statements_current FROM d1.t AS performance_schema, performance_schema.events_statements_current", "d1", true, true);
+  // Three-part references are NEVER exempted by the alias.
+  expect_pfs("SELECT performance_schema.events_statements_current.SQL_TEXT FROM d1.t AS performance_schema", "d1", true, true);
+  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, false);  // allow-listed table
+  // Parenthesized table factor: the inner alias is visible in the query block.
+  expect_pfs("SELECT performance_schema.i FROM (d1.t AS performance_schema) x WHERE performance_schema.i > 0", "d1", true, false);
+  // A COLUMN alias named performance_schema does not set the carve-out: assert the
+  // scan_context flag directly (precision), plus the fail-closed statement outcome.
+  {
+    const char *q = "SELECT 1 AS performance_schema FROM d1.t WHERE performance_schema.i = 1";
+    std::vector<Token> tk = tokenize(q, std::strlen(q));
+    ScanCtx ctx = scan_context(tk);
+    size_t where_ps = 0;
+    for (size_t k = 0; k + 1 < tk.size(); ++k)
+      if (ieq(tk[k].text, "PERFORMANCE_SCHEMA") && tk[k + 1].kind == Token::kPunct &&
+          tk[k + 1].text == ".")
+        where_ps = k;
+    if (ctx.ps_alias_in_scope[where_ps]) {
+      std::printf("FAIL column alias must not set ps_alias_in_scope\n");
+      ++failures;
+    }
+    // The 2-part performance_schema.i reference fails closed (no table alias in scope);
+    // MySQL itself rejects the statement (a column alias is not visible in WHERE).
+    expect_pfs(q, "d1", true, true);
+  }
+
+  // --- Multi-DELETE with a schema-qualified target (live-probed on 8.4.11) ------------------
+  // MySQL 8.4.11 REJECTS a schema-qualified multi-DELETE target outright:
+  //   DELETE performance_schema.setup_consumers FROM d1.t WHERE 0
+  //     -> ERROR 1109 Unknown table 'setup_consumers' in MULTI DELETE
+  // (same with a trailing "AS performance_schema" alias, and for the allow-listed
+  // global_status target; the aliased-source form "DELETE x FROM
+  // performance_schema.setup_consumers AS x JOIN ..." parses but the server denies DELETE
+  // on PFS even for root: ERROR 1142). The plan's DELETE factor-arming is therefore NOT
+  // added — its condition (server acceptance) did not hold. The scanner still fails closed
+  // on the no-alias form; the trailing-alias form is a residual that the server's 1109
+  // rejection makes unreachable (pinned here as documentation of the current behavior).
+  expect_pfs("DELETE performance_schema.setup_consumers FROM d1.t WHERE 0", "d1", true, true);
+  expect_pfs("DELETE performance_schema.setup_consumers FROM d1.t AS performance_schema WHERE 0", "d1", true, false);
+  expect_pfs("DELETE performance_schema.global_status FROM d1.t WHERE 0", "d1", true, false);
+
+  // LATERAL and JSON_TABLE factors are derived data sources, not PFS base tables (only
+  // their unquoted keyword tokens are excluded; inner FROM factors stay scanned).
+  expect_pfs("SELECT * FROM d1.t, LATERAL (SELECT 1) b", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM LATERAL (SELECT 1) b", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$')) jt", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$')) jt", "", false, false);
+  expect_pfs("SELECT * FROM `JSON_TABLE`", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM LATERAL (SELECT COUNT(*) FROM threads) l", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS (x INT PATH '$')), threads", "performance_schema", true, true);
+
+  // User variables after INTO or FROM are not table references; real table factors in
+  // the same statement are still checked.
+  expect_pfs("SELECT 1 INTO @n", "performance_schema", true, false);
+  expect_pfs("SELECT 1 INTO @n, @m FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT 1 INTO @n", "", false, false);
+  expect_pfs("PREPARE s FROM @sql", "performance_schema", true, false);
+  expect_pfs("PREPARE s FROM @sql; EXECUTE s USING @p; DEALLOCATE PREPARE s", "performance_schema", true, false);
+  expect_pfs("SELECT @performance_schema", "performance_schema", true, false);
+  expect_pfs("SELECT 1 INTO @n FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT @n FROM events_statements_current", "performance_schema", true, true);
+
+  // --- Coverage audit additions: LC-3 5-digit skip, CTE names/state, kExpr set ops, aliases ---
+  // 5-digit version marker > server_version skips like 6-digit; at server_version=0 body scans.
+  expect_pfs("SELECT /*!90000 performance_schema.threads */ 1 FROM d1.t", "d1", true, false, 80411);
+  expect_pfs("SELECT /*!90000 performance_schema.threads */ 1 FROM d1.t", "d1", true, true, 0);
+  // Backquoted CTE names enter the CTE scope; bodies are still scanned for physical reads.
+  expect_pfs("WITH `threads` AS (SELECT 1) SELECT * FROM `threads`", "performance_schema", true, false);
+  expect_pfs("WITH `c` AS (SELECT 1 AS n) SELECT n FROM `c`", "performance_schema", true, false);
+  expect_pfs("WITH `threads` AS (SELECT SQL_TEXT FROM performance_schema.threads) SELECT * FROM `threads`", "performance_schema", true, true);
+  // Set operators inside an expression (IN (...)) convert kExpr to a clause frame (LC-7).
+  expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) UNION SELECT 1 FROM threads)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) EXCEPT SELECT 1 FROM threads)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) INTERSECT SELECT 1 FROM threads)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) UNION SELECT THREAD_ID FROM threads)", "", false, true);
+  expect_pfs("SELECT * FROM global_status WHERE 1 IN ((SELECT 1) UNION SELECT 1 FROM global_status)", "performance_schema", true, false);
+  // ON keyword cannot precede an implicit alias (cannot_precede_alias): ON performance_schema.c
+  // must not set ps_alias on the query block (otherwise it exempts real PFS tables in block).
+  expect_pfs("SELECT performance_schema.threads FROM d1.t a JOIN d2.t2 b ON performance_schema.c = 1", "d1", true, true);
+  expect_pfs("SELECT performance_schema.threads FROM d1.t a JOIN d2.t2 b ON x = 1 AND performance_schema.c = 1", "d1", true, true);
+  // Implicit performance_schema alias after derived-table ')' and after backquoted table name,
+  // and implicit (no AS) alias inside a kTable factor, set ps_alias for column qualification.
+  expect_pfs("SELECT performance_schema.i FROM (SELECT 1 AS i) performance_schema", "d1", true, false);
+  expect_pfs("SELECT performance_schema.i FROM `t` performance_schema", "d1", true, false);
+  expect_pfs("SELECT performance_schema.i FROM (d1.t performance_schema) WHERE performance_schema.i > 0", "d1", true, false);
+  // Comma-position qualified PFS table after those aliases is a real table and still denies.
+  expect_pfs("SELECT * FROM (SELECT 1) performance_schema, performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM `t` performance_schema, performance_schema.threads", "d1", true, true);
+  // CTE-definition state clears to kCteNone after last body: main-query table comma is a table.
+  expect_pfs("WITH c AS (SELECT 1) SELECT * FROM d1.t, threads", "performance_schema", true, true);
+  expect_pfs("WITH c AS (SELECT 1) SELECT * FROM d1.t, events_statements_current", "performance_schema", false, true);
+  // (VALUES ROW(...)) after FROM is a query-expression derived table (kClause + kClExpr).
+  expect_pfs("SELECT * FROM (VALUES ROW(1)) AS v", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM (VALUES ROW(threads)) AS v", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM (VALUES ROW(1)) AS v, threads", "performance_schema", true, true);
+  // GROUP/ORDER/SET switch to kClExpr: their commas are item/column commas, not table commas.
+  expect_pfs("SELECT x, threads FROM d1.t GROUP BY x, threads", "performance_schema", true, false);
+  expect_pfs("SELECT x, threads FROM d1.t ORDER BY x, threads", "performance_schema", true, false);
+  expect_pfs("UPDATE d1.t SET a = 1, threads = 2", "performance_schema", true, false);
+  expect_pfs("SELECT x, events_statements_current FROM d1.t GROUP BY x, events_statements_current", "d1", false, false);
+  expect_pfs("SELECT x, threads FROM threads GROUP BY x, threads", "performance_schema", true, true);
+  expect_pfs("UPDATE threads SET a = 1, threads = 2", "performance_schema", true, true);
+  // LATERAL exemption is for the unquoted keyword only (kw_is), like JSON_TABLE above.
+  expect_pfs("SELECT * FROM `LATERAL`", "performance_schema", true, true);
+  // --- R3 F1: GROUP BY ... WITH ROLLUP is not a CTE list -----------------------
+  expect_pfs("SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP WINDOW w AS (ORDER BY i), threads AS (ORDER BY i) UNION ALL SELECT PROCESSLIST_INFO, 1 FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP WINDOW w AS (ORDER BY i), threads AS (ORDER BY i) UNION ALL SELECT PROCESSLIST_INFO, 1 FROM threads", "d1", false, true);
+  expect_pfs("SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP HAVING COUNT(*) >= 0 UNION ALL SELECT 1 FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP", "performance_schema", true, false);
+  expect_pfs("WITH `rollup` AS (SELECT 1 AS x) SELECT x FROM `rollup`", "performance_schema", true, false);
+  expect_pfs("EXPLAIN WITH threads AS (SELECT 1 AS x) SELECT x FROM threads", "performance_schema", true, false);
+  expect_pfs("EXPLAIN WITH c AS (SELECT SQL_TEXT FROM performance_schema.threads) SELECT * FROM c", "d1", true, true);
+  expect_pfs("SELECT 1; WITH threads AS (SELECT 1 AS x) SELECT x FROM threads", "performance_schema", true, false);
+
+  // --- R3 F2: trailing-dot decimal numbers are not identifier dots -----------
+  expect_pfs("SELECT PROCESSLIST_INFO, 1. FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO, 1. FROM threads", "d1", false, true);
+  expect_pfs("SELECT PROCESSLIST_INFO, 1.FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON a.i = 1. JOIN threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON a.i = 1.JOIN threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO, 123456789012345678901234567890. FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 123456789012345678901234567890. FROM threads", "", false, true);
+  expect_pfs("SELECT 1. FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT 1. FROM global_status", "d1", false, false);
+  expect_pfs("SELECT 123456789012345678901234567890. FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT 1.5, t.i FROM d1.t AS t", "performance_schema", true, false);
+  expect_pfs("SELECT `123`.i FROM d1.t AS `123`", "performance_schema", true, false);
+
+  // --- R3 F4: VALUES(col) function in table-list vs DML row constructors ------
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, threads", "performance_schema", true, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, threads", "d1", false, true);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON a.i = VALUES(b.i), threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, events_statements_history_long", "", false, true);
+  expect_pfs("SELECT * FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, global_status", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, d1.u", "performance_schema", true, false);
+  expect_pfs("INSERT d1.t VALUES (1, 2)", "performance_schema", true, false);
+  expect_pfs("INSERT d1.t VALUES (1), (2), (3)", "performance_schema", true, false);
+  expect_pfs("INSERT d1.t (i) VALUES (1), (threads)", "performance_schema", true, false);
+  expect_pfs("INSERT INTO d1.t (i) VALUES (1), (2)", "performance_schema", true, false);
+  expect_pfs("INSERT d1.t PARTITION (p0) VALUES (1), (2)", "performance_schema", true, false);
+  expect_pfs("INSERT INTO threads VALUES (1)", "performance_schema", true, true);
+  expect_pfs("INSERT threads VALUES (1), (2)", "performance_schema", true, true);
+
+  // --- R3 F5: version-skipped comments skip one nested level ------------------
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*!999999 /* */ d1.t AS performance_schema WHERE */ performance_schema.threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*!80412 /* */ d1.t AS performance_schema WHERE */ performance_schema.threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*!999999 /* */ d1.t AS performance_schema WHERE */ performance_schema.threads", "d1", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM /*!999999 /* */ threads AS x WHERE 1=1 */ threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT 1 FROM d1.t /*!999999 /* */ ignored */ WHERE i > 0", "d1", true, false, 80411);
+
+  // --- R3 F3: runtime version-id parsing and running-version comment gating ---
+  {
+    struct VerCase { const char *s; unsigned long want; } vcs[] = {
+      {"8.4.11", 80411}, {"9.7.4", 90704}, {"26.10.0", 261000},
+      {"8.4.11-debug", 80411}, {"8.4.11-commercial", 80411}, {"26.10.0.0", 261000},
+      {"", 0}, {"8.4", 0}, {"8.4.x", 0}, {"8", 0}, {"abc.4.11", 0}, {"10001.0.0", 0}, {".4.11", 0},
+    };
+    for (const auto &vc : vcs) {
+      const unsigned long got = parse_server_version_id(vc.s, std::strlen(vc.s));
+      if (got != vc.want) {
+        std::printf("FAIL version parse %s got %lu want %lu\n", vc.s, got, vc.want);
+        ++failures;
+      }
+    }
+    if (parse_server_version_id(nullptr, 5) != 0) ++failures;
+  }
+  // Simulates an 8.4.11-built library on an 8.4.12 server using RUNNING version 80412:
+  // /*!80412 ...*/ executes on server -> body must be scanned (deny); at running 80411 it skips.
+  expect_pfs("SELECT /*!80412 performance_schema.threads */ VARIABLE_NAME FROM global_status", "d1", true, false,
+             parse_server_version_id("8.4.11", 6));
+  expect_pfs("SELECT /*!80412 performance_schema.threads */ VARIABLE_NAME FROM global_status", "d1", true, true,
+             parse_server_version_id("8.4.12", 6));
+  expect_pfs("SELECT /*!80412 performance_schema.threads */ VARIABLE_NAME FROM global_status", "d1", true, true, 0);
+
+  // F5 exact server-verified 2-level nesting close position (live 8.4.11 result 5 = 1+4):
+  {
+    const char *q = "SELECT 1 /*!999999 /* /* */ ignored */ + 4";
+    std::vector<Token> tk = tokenize(q, std::strlen(q), true, false, 80411);
+    const char *want_t[] = {"SELECT", "1", "+", "4"};
+    bool ok_tok = tk.size() == 4;
+    for (size_t k = 0; ok_tok && k < 4; ++k)
+      if (tk[k].text != want_t[k]) ok_tok = false;
+    if (!ok_tok) {
+      std::printf("FAIL 2-level skipped comment close position produced %zu tokens\n", tk.size());
+      ++failures;
+    }
+  }
+
+  // --- R4 marker boundary: 5 digits + optional 6th only before whitespace ------
+  // Exact CR payload (6th digit '1' followed by ',' -> version 80000 executes body
+  // '1, PROCESSLIST_INFO FROM ...'; live-verified rc=0 returning 44 rows on 8.4.11).
+  expect_pfs("SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */", "d1", false, true, 80411);
+  expect_pfs("SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */", "performance_schema", true, true, 0);
+  // Executed 6th-digit no-space body with unqualified restricted PFS table under PFS.
+  expect_pfs("SELECT /*!804101, PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, true, 80411);
+  expect_pfs("SELECT /*!800001, THREAD_ID FROM threads */", "performance_schema", true, true, 80411);
+  // 5-digit marker needs NO space after 5th digit; newer 5-digit 99999 skips even before ','.
+  expect_pfs("SELECT 1 /*!99999, UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, false, 80411);
+  expect_pfs("SELECT 1 /*!99999, UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, true, 0);
+  expect_pfs("SELECT 1 /*!80000,2 */", "performance_schema", true, false, 80411);
+  // Spaced 6-digit future markers with space / tab / newline / CR all skip (my_isspace).
+  expect_pfs("SELECT 1 /*!999999 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, false, 80411);
+  expect_pfs("SELECT 1 /*!999999\tUNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, false, 80411);
+  expect_pfs("SELECT 1 /*!999999\nUNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, false, 80411);
+  expect_pfs("SELECT 1 /*!999999\rUNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", true, false, 80411);
+  // 6-digit no-space whose first 5 digits exceed server (80412 > 80411) skips whole body.
+  expect_pfs("SELECT 1 /*!804121, */ FROM performance_schema.global_status", "d1", true, false, 80411);
+
+  {
+    const char *q = "SELECT /*!42*/";
+    std::vector<Token> tk = tokenize(q, std::strlen(q), true, false, 80411);
+    if (tk.size() != 2 || tk[0].text != "SELECT" || tk[1].text != "42") {
+      std::printf("FAIL <5 digit /*! body start produced %zu tokens\n", tk.size());
+      ++failures;
+    }
+    const char *q2 = "SELECT /*!800001, x */";
+    std::vector<Token> tk2 = tokenize(q2, std::strlen(q2), true, false, 80411);
+    if (tk2.size() != 4 || tk2[1].text != "1" || tk2[2].text != "," || tk2[3].text != "X") {
+      std::printf("FAIL 6th digit body token boundary produced %zu tokens\n", tk2.size());
+      ++failures;
+    }
+  }
+
+  // --- R5 CTE name case rules (lctn=0 exact, lctn=1/2 case-insensitive) ----------
+  // lctn=0 (case_insensitive_cte=false default): backquoted or unquoted case mismatch
+  // between CTE name and table ref does NOT shadow physical PFS table -> DENY.
+  expect_pfs("WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads", "performance_schema", true, true, 80411, false);
+  expect_pfs("WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads", "d1", false, true, 80411, false);
+  expect_pfs("WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads", "performance_schema", true, true, 0);
+  // Unquoted case mismatch tests original kWord spelling preservation (not upper-cased text):
+  expect_pfs("WITH threads AS (SELECT 1) SELECT PROCESSLIST_INFO FROM THREADS", "performance_schema", true, true, 80411, false);
+  expect_pfs("WITH Threads AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads", "performance_schema", true, true, 80411, false);
+  expect_pfs("WITH threads AS (SELECT 1) SELECT PROCESSLIST_INFO FROM THREADS", "d1", false, true, 80411, false);
+  // Exact-case clean CTE still shadows (allowed), even restricted PFS-like CTE name.
+  expect_pfs("WITH `threads` AS (SELECT 1 AS x) SELECT x FROM `threads`", "performance_schema", true, false, 80411, false);
+  expect_pfs("WITH threads AS (SELECT 1 AS x) SELECT x FROM threads", "performance_schema", true, false, 80411, false);
+  expect_pfs("WITH `Clean` AS (SELECT 1 AS x) SELECT x FROM `Clean`", "performance_schema", true, false, 80411, false);
+  // Non-recursive self-body physical read with mixed case still physical & denied:
+  expect_pfs("WITH `threads` AS (SELECT SQL_TEXT FROM `threads`) SELECT * FROM `threads`", "performance_schema", true, true, 80411, false);
+  // Later CTE name differing only in case is neither earlier-visible nor physical-equal at lctn=0:
+  expect_pfs("WITH `threads` AS (SELECT SQL_TEXT FROM `THREADS`), `THREADS` AS (SELECT 1) SELECT 1 FROM `threads`", "performance_schema", true, true, 80411, false);
+  // Qualified performance_schema table never resolves to a CTE regardless of case rule.
+  expect_pfs("WITH `threads` AS (SELECT 1) SELECT * FROM performance_schema.threads", "d1", true, true, 80411, false);
+
+  // lctn=1 or lctn=2 (case_insensitive_cte=true): server lowercases CTE and ref names
+  // before memcmp -> case-insensitive match shadows physical table -> CTE allow:
+  expect_pfs("WITH `THREADS` AS (SELECT 1 AS x) SELECT x FROM threads", "performance_schema", true, false, 80411, true);
+  expect_pfs("WITH `THREADS` AS (SELECT 1 AS x) SELECT x FROM threads", "d1", false, false, 80411, true);
+  expect_pfs("WITH threads AS (SELECT 1 AS x) SELECT x FROM THREADS", "performance_schema", true, false, 80411, true);
+  expect_pfs("WITH Threads AS (SELECT 1 AS x) SELECT x FROM tHrEaDs", "performance_schema", true, false, 80411, true);
+  // Even under ci=true, body physical PFS reads and qualified PFS refs still deny:
+  expect_pfs("WITH `THREADS` AS (SELECT SQL_TEXT FROM events_statements_current) SELECT x FROM threads", "performance_schema", true, true, 80411, true);
+  expect_pfs("WITH `THREADS` AS (SELECT 1 AS x) SELECT * FROM performance_schema.threads", "d1", true, true, 80411, true);
+  expect_pfs("WITH `THREADS` AS (SELECT SQL_TEXT FROM `events_statements_current`) SELECT x FROM threads", "", false, true, 80411, true);
+
+  // --- R6: trailing ORDER BY / LIMIT on parenthesized query expressions --------
+  // Positive allow: table-free derived constants and allow-listed outer tables.
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q", "d1", false, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q", "d1", false, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 1 OFFSET 0) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1 LIMIT 1 OFFSET 0) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2 LIMIT 1) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1 AS a, 2 AS b) ORDER BY a, b LIMIT 1 OFFSET 0) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) AS q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1 AS threads) ORDER BY threads, 1) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q, global_status", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) AS q, global_status", "d1", false, false);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) UNION ALL (SELECT 3, 4) ORDER BY 1, 2 LIMIT 1, 2) q", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM ((SELECT 1) ORDER BY (SELECT 1)) q", "performance_schema", true, false);
+  // Negative deny: outer table-list comma after closing ')' STILL arms restricted tables.
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q, threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q, threads", "d1", false, true);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q, threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1) ORDER BY 1) q, events_statements_current", "", false, true);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q, performance_schema.events_statements_history_long", "d1", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) AS q, performance_schema.threads", "d1", true, true);
+  // Subqueries inside ORDER BY still scanned: inner FROM threads not masked by outer kClExpr.
+  expect_pfs("SELECT * FROM ((SELECT 1) ORDER BY (SELECT THREAD_ID FROM threads), 1) q", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((SELECT 1) ORDER BY (SELECT THREAD_ID FROM performance_schema.threads)) q", "d1", true, true);
+  // Real parenthesized restricted table factors remain denied (not query expressions).
+  expect_pfs("SELECT * FROM (threads)", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM ((threads))", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (d1.t, threads)", "performance_schema", true, true);
+
+  // --- R7 F1: CTE WITH after EXPLAIN options (kClNone query-block start) ------
+  expect_pfs("EXPLAIN ANALYZE WITH threads AS (SELECT 1 AS n) SELECT n FROM threads", "performance_schema", true, false, 80411);
+  expect_pfs("EXPLAIN FORMAT=TREE WITH threads AS (SELECT 1 AS n) SELECT n FROM threads", "performance_schema", true, false, 80411);
+  expect_pfs("EXPLAIN FORMAT=JSON WITH `threads` AS (SELECT 1 AS x) SELECT x FROM `threads`", "performance_schema", true, false, 80411);
+  expect_pfs("EXPLAIN ANALYZE WITH c AS (SELECT 1 AS n) SELECT n FROM c", "d1", true, false, 80411);
+  // Real physical PFS reads in body or non-recursive self-name still denied after EXPLAIN options.
+  expect_pfs("EXPLAIN ANALYZE WITH threads AS (SELECT SQL_TEXT FROM threads) SELECT * FROM threads", "performance_schema", true, true, 80411);
+  expect_pfs("EXPLAIN FORMAT=TREE WITH c AS (SELECT SQL_TEXT FROM performance_schema.threads) SELECT * FROM c", "d1", true, true, 80411);
+  expect_pfs("EXPLAIN ANALYZE WITH threads AS (SELECT SQL_TEXT FROM threads) SELECT * FROM threads", "d1", false, true, 80411);
+
+  // --- R7 F2: explicit in_join_cond keeps VALUES() expr in ON across any op -----
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON 1 DIV VALUES(a.i) IS NULL, threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON 1 DIV VALUES(a.i) IS NULL, threads", "d1", false, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON 1 MOD VALUES(a.i) IS NULL, threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON BINARY VALUES(a.i) IS NULL, threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON (1 DIV VALUES(a.i)) IS NULL, threads", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT * FROM (d1.t a JOIN d1.t b ON 1 MOD VALUES(a.i) IS NULL, threads)", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT * FROM (d1.t a JOIN d1.t b ON 1 DIV VALUES(a.i), performance_schema.threads)", "d1", true, true, 80411);
+  // Word-operator breadth loop (all extra words tested dynamically as well):
+  for (const char *wop : {"DIV", "MOD", "BINARY", "SOUNDS", "MEMBER", "SUCH"}) {
+    std::string q = std::string("SELECT * FROM d1.t a JOIN d1.t b ON 1 ") + wop + " VALUES(a.i), threads";
+    expect_pfs(q.c_str(), "performance_schema", true, true, 80411);
+  }
+  // Positive allow controls: row constructors and comma to allow-listed/non-PFS tables.
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON 1 DIV VALUES(a.i) IS NULL, global_status", "performance_schema", true, false, 80411);
+  expect_pfs("SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON 1 MOD VALUES(a.i) IS NULL, d1.u", "performance_schema", true, false, 80411);
+  expect_pfs("INSERT d1.t VALUES (1), (2)", "performance_schema", true, false, 80411);
+  expect_pfs("INSERT d1.t (i) VALUES (1, threads), (2)", "performance_schema", true, false, 80411);
+
+  // --- R7 F3: read_only and other policy scanners get running server_version ----
+  expect_ro("call", "/*!99999 CALL mysql_mcp.x */ CALL shop.cleanup()", true, 80411);
+  expect_ro("call", "/*!999999 CALL mysql_mcp.x */ CALL shop.cleanup()", true, 261000);  // 6-digit >26.10.0 skips everywhere
+  expect_ro("call", "/*!999999 CALL mysql_mcp.x */ CALL shop.cleanup()", true, 90704);
+  // Header default server_version=0 (legacy never-skip) still leaves comment CALL first -> allows;
+  // production .cc passes running_version_id (never 0), which skips body and denies outer shop CALL.
+  const char *ro_def_q = "/*!99999 CALL mysql_mcp.x */ CALL shop.cleanup()";
+  if (read_only_violation("call", ro_def_q, std::strlen(ro_def_q)) != nullptr) ++failures;
+  expect_ro("call", "/*!99999 CALL shop.cleanup() */ CALL mysql_mcp.list_tables('d')", false, 80411);
+  expect_ro("call", "/*!80411 CALL shop.cleanup() */ CALL mysql_mcp.list_tables('d')", true, 80411);  // <=sv executes -> outer AND inner? t0 is inner CALL shop -> deny
+  expect_ro("select", "SELECT /*!80412 FOR UPDATE */ 1", false, 80411);  // newer body skipped -> clean SELECT 1
+  expect_ro("select", "SELECT /*!80412 FOR UPDATE */ 1", true);          // sv=0 default -> body scanned -> FOR UPDATE deny
+  expect_ro("select", "SELECT /*!80411 FOR UPDATE */ 1", true, 80411);   // equal version executes -> FOR UPDATE real
+
+  {
+    // Other tokenize policy callers pass server_version cleanly:
+    const char *tl_skip = "SET /*!99999 MAX_EXECUTION_TIME = 0 */ SESSION sql_mode = 'x'";
+    if (time_limit_violation("set_option", tl_skip, std::strlen(tl_skip), 1000, 80411) != nullptr) ++failures;
+    const char *tl_real_q = "SET MAX_EXECUTION_TIME = 0";
+    if (time_limit_violation("set_option", tl_real_q, std::strlen(tl_real_q), 1000, 80411) == nullptr) ++failures;
+    const char *ht_skip = "DO 1 /*!99999 + (SELECT 999) */ + 0";
+    if (hides_table_reads("do", ht_skip, std::strlen(ht_skip), 80411) != false) ++failures;
+    const char *ht_real_q = "DO (SELECT 1)";
+    if (hides_table_reads("do", ht_real_q, std::strlen(ht_real_q), 80411) != true) ++failures;
+  }
+
+  // --- R7 F4: single-state in_comment nested /*! model -------------------------
+  // Server executes outer AND nested executing body; FIRST unskipped */ closes outer.
+  expect_pfs("SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "d1", false, true, 80411);
+  expect_pfs("SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "performance_schema", true, true, 0);
+  // Nested unversioned (<5 digit) /*! inside executing outer body also tokenized as code:
+  expect_pfs("SELECT 1 /*!80000 /*! UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */", "performance_schema", true, true, 80411);
+  // Pure clean nested executing constants allowed (no PFS table read).
+  expect_pfs("SELECT 1 /*!80000 /*!80000 + 2 */", "performance_schema", true, false, 80411);
+  // Nested SKIPPED inner /*!999999 inside executing outer: inner skipped, outer stays open to its own */.
+  expect_pfs("SELECT 1 /*!80000 UNION ALL SELECT PROCESSLIST_INFO FROM performance_schema.threads /*!999999 ignored */ */", "performance_schema", true, true, 80411);
+  expect_pfs("SELECT 1 /*!80000 UNION ALL /*!999999 SELECT 1 FROM performance_schema.threads */ SELECT 2 */", "performance_schema", true, false, 80411);
+  {
+    // Direct token boundary checks (exact server pointer expectations):
+    // 1) Single-state close at FIRST unskipped */ of nested executing /*!:
+    const char *q1 = "SELECT 1 /*!80000 /*!80000 UNION SELECT 2 */";
+    std::vector<Token> t1 = tokenize(q1, std::strlen(q1), true, false, 80411);
+    const char *w1[] = {"SELECT", "1", "UNION", "SELECT", "2"};
+    bool ok1 = t1.size() == 5;
+    for (size_t k = 0; ok1 && k < 5; ++k) if (t1[k].text != w1[k]) ok1 = false;
+    if (!ok1) { std::printf("FAIL nested executing single-close token list mismatch (%zu tokens)\n", t1.size()); ++failures; }
+
+    // 2) Inner skipped /*!999999 consumes inner */ and outer stays open until outer */:
+    const char *q2 = "SELECT 1 /*!80000 + 0 /*!999999 + 999 */ + 4 */";
+    std::vector<Token> t2 = tokenize(q2, std::strlen(q2), true, false, 80411);
+    const char *w2[] = {"SELECT", "1", "+", "0", "+", "4"};
+    bool ok2 = t2.size() == 6;
+    for (size_t k = 0; ok2 && k < 6; ++k) if (t2[k].text != w2[k]) ok2 = false;
+    if (!ok2) { std::printf("FAIL nested skip outer-open token list mismatch (%zu tokens)\n", t2.size()); ++failures; }
+
+    // 3) Two closers after nested executing: first closes, second becomes literal punct * and /:
+    const char *q3 = "SELECT 1 /*!80000 /*!80000 */ + 2 */";
+    std::vector<Token> t3 = tokenize(q3, std::strlen(q3), true, false, 80411);
+    bool found_close_punct = false;
+    for (size_t k = 0; k + 1 < t3.size(); ++k)
+      if (t3[k].kind == Token::kPunct && t3[k].text == "*" && t3[k + 1].kind == Token::kPunct && t3[k + 1].text == "/")
+        found_close_punct = true;
+    if (!found_close_punct) { std::printf("FAIL second */ was swallowed instead of emitted as stray tokens\n"); ++failures; }
+  }
+
+  // --- R7 F5: "--" followed by control byte starts line comment; non-ctrl not ----
+  expect_pfs("SELECT 1 FROM --\001 d1.t AS performance_schema WHERE\nperformance_schema.threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1 FROM --\001 d1.t AS performance_schema WHERE\nperformance_schema.threads", "d1", false, true);
+  expect_pfs("SELECT 1 FROM --\037 d1.t AS performance_schema WHERE\nthreads", "performance_schema", true, true);
+  expect_pfs("SELECT COUNT(*) FROM --\177 d1.t AS performance_schema WHERE\nperformance_schema.threads", "performance_schema", true, true);
+  // Executing SQL AFTER a non-comment "--1" arithmetic sequence must NOT be skipped as a line comment:
+  expect_pfs("SELECT 1--1, 2 FROM performance_schema.threads", "d1", true, true);
+  expect_pfs("SELECT a--1 FROM performance_schema.global_status", "d1", true, false);
+  expect_pfs("SELECT 1 -- ordinary note\r\nFROM global_status", "d1", true, false);
+  {
+    // Embedded NUL terminates -- line comment like server MY_LEX_COMMENT loop (c != 0):
+    // Build exact bytes: prefix up to NUL, then outer SQL after NUL:
+    std::string pre = "SELECT 1 FROM --\001 x ";
+    std::string post = "performance_schema.threads";
+    std::string full = pre;
+    full.push_back('\0');
+    full += post;
+    // After -- line ends at NUL (comment content ' x ' skipped; note preceding 'FROM ' before --:
+    // server sees SELECT 1 FROM <comment> performance_schema.threads -> FROM table follows NUL!
+    if (!reads_pfs_history(full.data(), full.size(), "d1", true, 80411)) {
+      std::printf("FAIL embedded-NUL -- comment did not resume tokens after NUL\n");
+      ++failures;
+    }
+  }
 
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;

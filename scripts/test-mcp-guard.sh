@@ -24,7 +24,16 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s  -- %s\n' "$1" "$2"; }
 CNAME_LCTN=$CNAME-lctn
-cleanup() { docker rm -f -v "$CNAME" "$CNAME_LCTN" >/dev/null 2>&1; }
+# F5 guarantee: no exit path leaves mcp.enabled=OFF behind. The F5 block sets F5_OFF=1
+# before closing admission and clears it after restoring; the trap restores on any exit.
+# The LC-4 block toggles mcp.read_only OFF for a few statements; the trap restores it
+# unconditionally so an abort inside that window cannot leave it off.
+F5_OFF=0
+cleanup() {
+	[ "$F5_OFF" = 1 ] && sql "SET GLOBAL mcp.enabled = ON" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.read_only = ON" >/dev/null 2>&1
+	docker rm -f -v "$CNAME" "$CNAME_LCTN" >/dev/null 2>&1
+}
 trap cleanup EXIT
 
 # as USER PASS SQL: run SQL over TCP; prints rows (tab-separated) or the client error.
@@ -141,6 +150,109 @@ expect "mcp: a history-named alias is not a table reference" "$(mcp "SELECT 1 AS
 # non-allow-listed PFS table after it is denied; an allow-listed one still works.
 denied "mcp: unqualified PFS table after STRAIGHT_JOIN" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t STRAIGHT_JOIN threads")" "mcp.deny_system_schemas"
 expect "mcp: STRAIGHT_JOIN to an allow-listed PFS table works" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t STRAIGHT_JOIN global_status")" "^1$"
+# STRAIGHT_JOIN is also a select option right after SELECT: it must not arm a table factor
+# (pre-fix marked FROM or the select item as table_start under USE performance_schema).
+expect "mcp: STRAIGHT_JOIN select option over allow-listed global_status" "$(mcp "USE performance_schema; SELECT STRAIGHT_JOIN COUNT(*) >= 0 FROM global_status")" "^1$"
+
+# --- CodeRabbit round 2: statement-text scan on a live server (chunk 1 policy) ----------------
+# Parenthesized table factors are table references (live-verified on 8.4.11 via
+# single_table_parens); scalar and function-call parens over a history-named alias are not.
+denied "parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM (events_statements_history_long)")" "mcp.deny_system_schemas"
+denied "doubly parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((events_statements_current))")" "mcp.deny_system_schemas"
+denied "parenthesized join over a PFS table" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (global_status JOIN events_statements_current ON 1 = 1)")" "mcp.deny_system_schemas"
+denied "table-list comma then parenthesized factor" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t g, (events_statements_current)")" "mcp.deny_system_schemas"
+expect "scalar paren over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT (events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^7$"
+expect "function argument over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT COUNT(events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^1$"
+# F3: an alias named like the schema qualifies a column, not a Performance Schema table.
+expect "alias-qualified column named like the schema is allowed" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status AS performance_schema")" "^1$"
+denied "parenthesized qualified PFS table" "$(mcp "SELECT COUNT(*) FROM (performance_schema.events_statements_current)")" "mcp.deny_system_schemas"
+# F4: CTE names resolve in scope; every CTE body is still scanned for physical tables.
+expect "simple CTE under USE performance_schema" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT n FROM c")" "^1$"
+expect "CTE column list" "$(mcp "USE performance_schema; WITH c(a, b) AS (SELECT 1, 2) SELECT a FROM c")" "^1$"
+expect "multiple CTEs: a later body sees the earlier one" "$(mcp "USE performance_schema; WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b")" "^1$"
+expect "nested CTE shadows the outer name" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (WITH c AS (SELECT 2 AS n) SELECT n FROM c) d")" "^2$"
+expect "outer CTE visible inside a subquery" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (SELECT n FROM c) d")" "^1$"
+expect "recursive CTE" "$(mcp "USE performance_schema; WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 2) SELECT n FROM c" | tr '\n' ' ')" "^1 2 $"
+# Restricted-name CTEs with clean bodies are allowed (live-verified on 8.4.11): the
+# unqualified reference resolves to the CTE, so no physical PFS table is read. The
+# denied traps below are the body-self-reference and later-CTE-visibility cases.
+expect "restricted-name CTE with a clean body is allowed" "$(mcp "USE performance_schema; WITH events_statements_history_long AS (SELECT 1 AS n) SELECT n FROM events_statements_history_long")" "^1$"
+expect "recursive restricted-name CTE is allowed" "$(mcp "USE performance_schema; WITH RECURSIVE events_statements_history_long(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM events_statements_history_long WHERE n < 2) SELECT n FROM events_statements_history_long" | tr '\n' ' ')" "^1 2 $"
+denied "CTE body reads a physical PFS table" "$(mcp "USE performance_schema; WITH c AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM c")" "mcp.deny_system_schemas"
+# Live-verified traps (grammar-8.4.11.log): a non-recursive CTE's self-name in its own
+# body IS the physical table, and a later CTE does not shadow a physical table in an
+# earlier body — both must stay denied.
+denied "non-recursive CTE self-name in its body is the physical table" "$(mcp "USE performance_schema; WITH events_statements_history_long AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM events_statements_history_long")" "mcp.deny_system_schemas"
+denied "later restricted-name CTE does not shadow in an earlier body" "$(mcp "USE performance_schema; WITH a AS (SELECT COUNT(*) FROM events_statements_current), events_statements_current AS (SELECT 1) SELECT * FROM a")" "mcp.deny_system_schemas"
+
+# --- CodeRabbit round 2: statement-text scan on a live server (chunk 2 policy) ----------------
+# LC-2..LC-7: forms the scanner must see through, checked unconditionally on every CI
+# version (no version-conditional checks; EXCEPT/INTERSECT are unit-only, not valid on
+# 8.4/9.7). The index gives the LC-2 hints a real index to name (d1.t has no PRIMARY
+# key). Every statement shape below was live-verified to execute cleanly on 8.4.11:
+# the guard refuses them at query start, but a guard failure would return clean rows,
+# not an error, so the denied checks catch it. SQL with backticks is passed in single
+# quotes so bash never runs them as command substitution.
+sql "CREATE INDEX d1_t_i_idx ON d1.t (i)" >/dev/null
+denied "mcp: USE INDEX FOR ORDER BY hint over a qualified PFS table (LC-2)" "$(mcp "SELECT * FROM d1.t USE INDEX FOR ORDER BY (d1_t_i_idx), performance_schema.events_statements_history_long")" "mcp.deny_system_schemas"
+denied "mcp: FORCE KEY FOR GROUP BY hint over a qualified PFS table (LC-2)" "$(mcp "SELECT * FROM d1.t FORCE KEY FOR GROUP BY (d1_t_i_idx), performance_schema.threads")" "mcp.deny_system_schemas"
+denied "mcp: USE INDEX FOR ORDER BY hint over an unqualified PFS table (LC-2)" "$(mcp "USE performance_schema; SELECT * FROM d1.t USE INDEX FOR ORDER BY (d1_t_i_idx), threads")" "mcp.deny_system_schemas"
+denied "mcp: FORCE INDEX FOR GROUP BY hint over an unqualified PFS table (LC-2)" "$(mcp "USE performance_schema; SELECT * FROM d1.t FORCE INDEX FOR GROUP BY (d1_t_i_idx), events_statements_history_long")" "mcp.deny_system_schemas"
+# FOR JOIN scope (live-valid on 8.4.11): index list parens are not table factors, but a
+# following table-list comma still is. COUNT(*) avoids cross-table column ambiguity.
+expect "mcp: USE INDEX FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx)")" "^1$"
+denied "mcp: comma after FOR JOIN hint over an unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx), threads")" "mcp.deny_system_schemas"
+# Parenthesized table factor with FOR JOIN hint: index list is not a table factor, but a
+# comma after the hint's outer closing paren still starts a real table reference.
+expect "mcp: parenthesized FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx))")" "^1$"
+denied "mcp: comma after parenthesized FOR JOIN hint over unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx)), threads")" "mcp.deny_system_schemas"
+# Scalar DML-named functions REPLACE()/INSERT()/TRUNCATE() are expressions, not table factors
+# (identifier arg VARIABLE_NAME must not get table_start under USE performance_schema).
+expect "mcp: scalar REPLACE over global_status under USE performance_schema" "$(mcp "USE performance_schema; SELECT REPLACE(VARIABLE_NAME, 'Uptime', 'U') FROM global_status WHERE VARIABLE_NAME='Uptime'")" "^U$"
+expect "mcp: scalar INSERT and TRUNCATE functions over global_status" "$(mcp "USE performance_schema; SELECT CONCAT(INSERT('abcdef',2,3,'XY'), ':', TRUNCATE(123.456,2)) FROM global_status LIMIT 1")" "^aXYef:123.45$"
+# LC-3: a version-skipped executable comment hides its body (x WHERE) but not the table
+# reference outside it; the scanner skips the body like the server and still sees it.
+denied "mcp: version-skipped comment over a qualified PFS table (LC-3)" "$(mcp "SELECT COUNT(*) FROM /*!999999 x WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+denied "mcp: version-skipped comment over an unqualified PFS table (LC-3)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM /*!999999 x WHERE */ threads")" "mcp.deny_system_schemas"
+# R3 scanner-bypass regressions (live-verified valid SQL; guard-less mcp execution reads PFS
+# cleanly because mcp has SELECT on d1.* and SELECT ON performance_schema.*).
+denied "mcp: GROUP BY WITH ROLLUP fake CTE scope cannot hide PFS table" "$(mcp "USE performance_schema; SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP WINDOW w AS (ORDER BY i), threads AS (ORDER BY i) UNION ALL SELECT PROCESSLIST_INFO, 1 FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: trailing-dot decimal 1. cannot hide FROM after dot" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO, 1. FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: VALUES() function in ON keeps table-list comma arming" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, threads")" "mcp.deny_system_schemas"
+denied "mcp: skipped version comment one-level nesting cannot leak alias body" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO FROM /*!999999 /* */ d1.t AS performance_schema WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+# R4 marker boundary: 6th digit '1' not followed by whitespace -> version 80000 executes body.
+denied "mcp: version marker 6th digit without space must not skip executed PFS body" "$(mcp "SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
+# CTE names compare case-sensitively at lctn=0: `THREADS` CTE does not shadow physical threads.
+denied "mcp: CTE name case mismatch cannot hide physical PFS table (lctn=0)" "$(mcp 'USE performance_schema; WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads')" "mcp.deny_system_schemas"
+# Trailing ORDER BY / LIMIT on parenthesized query expressions: item/limit commas are
+# not table-list commas (pure constant derived selects read no table, no grant mask).
+expect "mcp: parenthesized query ORDER BY comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q")" "^1[[:space:]]2$"
+expect "mcp: parenthesized query LIMIT comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q")" "^1[[:space:]]2$"
+denied "mcp: word op DIV VALUES in ON cannot disarm table comma" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM performance_schema.global_status a JOIN performance_schema.global_status b ON 1 DIV VALUES(a.VARIABLE_VALUE) IS NULL, threads")" "mcp.deny_system_schemas"
+denied "mcp: read_only skips future comment before routing CALL" "$(mcp "/*!999999 CALL mysql_mcp.x */ CALL d1.nonexistent_outside_r7_xyz()")" "mcp.read_only"
+denied "mcp: nested executing /*! shares single close state" "$(mcp "SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
+denied "mcp: control byte after -- starts line comment" "$(mcp $'SELECT 1 FROM --\001 d1.t AS performance_schema WHERE\nperformance_schema.threads')" "mcp.deny_system_schemas"
+# MariaDB /*M! ... */ is an ordinary comment on MySQL: a fake alias/WHERE inside its body
+# must not unlock a following qualified PFS reference (mcp has SELECT on PFS and d1).
+denied "mcp: MariaDB comment fake alias cannot bypass PFS scan" "$(mcp "USE d1; SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+# TRUNCATE is nonreserved (ident_keyword): a select-list alias named truncate is not DML.
+expect "mcp: TRUNCATE keyword as column alias allowed" "$(mcp "USE performance_schema; SELECT 1 AS truncate, 2")" "^1[[:space:]]2$"
+# LC-5/LC-6: an ODBC { OJ ... } escape and dotted reserved-word column names are seen
+# through; the PFS table beside them is still a table reference.
+denied "mcp: ODBC { OJ ... } escape over a qualified PFS table (LC-5)" "$(mcp "SELECT COUNT(*) FROM { OJ performance_schema.events_statements_history_long }")" "mcp.deny_system_schemas"
+denied "mcp: dotted reserved-word name beside a qualified PFS table (LC-5/LC-6)" "$(mcp 'SELECT * FROM (SELECT 1 AS `order`) a JOIN d1.t b ON a.order = 1, performance_schema.threads')" "mcp.deny_system_schemas"
+denied "mcp: dotted reserved-word name over a qualified PFS table (LC-6)" "$(mcp 'SELECT a.with FROM performance_schema.threads JOIN (SELECT 1 AS `with`) a')" "mcp.deny_system_schemas"
+# LC-7: a set operation inside a parenthesized factor or an IN subquery is a table context.
+denied "mcp: UNION inside a parenthesized table factor (LC-7)" "$(mcp "SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM performance_schema.threads LIMIT 1) u")" "mcp.deny_system_schemas"
+denied "mcp: UNION inside an IN subquery (LC-7)" "$(mcp "SELECT COUNT(*) FROM (SELECT 1 AS x) q WHERE x IN ((SELECT 1) UNION SELECT THREAD_ID FROM performance_schema.threads)")" "mcp.deny_system_schemas"
+denied "mcp: unqualified UNION inside a parenthesized table factor (LC-7)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM threads LIMIT 1) u")" "mcp.deny_system_schemas"
+# Positive controls: the implicit-alias carve-out and the version-skipped comment both
+# still allow what they must.
+expect "mcp: implicit alias named like the schema qualifies its column" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status performance_schema")" "^1$"
+expect "mcp: version-skipped comment over an allow-listed PFS table" "$(mcp "SELECT COUNT(*) >= 0 FROM /*!999999 x WHERE */ performance_schema.global_status")" "^1$"
+# User variables after INTO or FROM are variables, not PFS table references.
+expect "mcp: user variable after INTO allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT 1 INTO @n; SELECT @n")" "^1$"
+expect "mcp: user variable in PREPARE source allowed under USE performance_schema" "$(mcp "USE performance_schema; SET @sql = 'SELECT 1'; PREPARE s FROM @sql; EXECUTE s; DEALLOCATE PREPARE s")" "^1$"
 
 # --- other accounts are not affected ---------------------------------------------------------
 expect "app (no MCP_USER) may write" "$(as app apppass1 "INSERT INTO d1.t VALUES (7); DELETE FROM d1.t WHERE i = 7; SELECT 'ok'")" "^ok$"
@@ -155,6 +267,20 @@ expect "mcp: INSERT with read_only OFF" "$(mcp "INSERT INTO d1.t VALUES (2); SEL
 expect "SET GLOBAL mcp.read_only = ON" "$(sql "SET GLOBAL mcp.read_only = ON")" "^$"
 expect "read_only is ON again" "$(sql "SELECT @@mcp.read_only")" "^1$"
 sql "DELETE FROM d1.t WHERE i = 2" >/dev/null
+
+# --- CodeRabbit round 2: LC-4 write statements over Performance Schema -----------------------
+# The read_only check runs before the PFS text scan, so these writes reach the scan only
+# with mcp.read_only OFF. mcp has SELECT only on performance_schema.*, so even a guard
+# failure returns ERROR 1142 (privilege), never ERROR 1290: the denied checks fail and no
+# PFS table is written (live-verified on 8.4.11). The window is closed immediately and
+# the restoration is proven; cleanup() restores read_only on any abort inside it.
+sql "SET GLOBAL mcp.read_only = OFF" >/dev/null
+denied "mcp: TRUNCATE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCATE performance_schema.events_statements_history")" "mcp.deny_system_schemas"
+denied "mcp: TRUNCATE TABLE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCATE TABLE performance_schema.events_statements_history")" "mcp.deny_system_schemas"
+denied "mcp: UPDATE LOW_PRIORITY IGNORE over a PFS table with read_only OFF (LC-4)" "$(mcp "UPDATE LOW_PRIORITY IGNORE performance_schema.setup_consumers SET enabled = enabled WHERE 0")" "mcp.deny_system_schemas"
+denied "mcp: INSERT over a PFS table with read_only OFF (LC-4)" "$(mcp "INSERT performance_schema.setup_actors VALUES ('wa_lc4', '%', '%', 'YES', 'YES')")" "mcp.deny_system_schemas"
+sql "SET GLOBAL mcp.read_only = ON" >/dev/null
+expect "mcp.read_only restored after LC-4 checks" "$(mcp "SELECT @@mcp.read_only")" "^1$"
 
 expect "SET GLOBAL mcp.allowed_schemas" "$(sql "SET GLOBAL mcp.allowed_schemas = ' d1 , other'")" "^$"
 denied "mcp: schema outside allowed_schemas" "$(mcp "SELECT * FROM d2.t")" "mcp.allowed_schemas"
@@ -285,23 +411,43 @@ took=$(($(date +%s) - start))
 if [ "$took" -le 3 ] && { [ -z "$do_slept" ] || printf '%s' "$do_slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s DO is stopped by the 1s watchdog (${took}s)"; else bad "mcp: DO time limit enforced" "took ${took}s, result '$do_slept'"; fi
 expect "mcp: no timed-out DO left running" "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(5)%'")" "^0$"
 expect "app (no MCP_USER) keeps max_execution_time 0" "$(as app apppass1 "SELECT @@max_execution_time")" "^0$"
-# --- PREPARE/EXECUTE must not orphan a watchdog ticket (maintainer item 1) -------------------
+# --- PREPARE/EXECUTE must not orphan a watchdog ticket (maintainer item 1, CodeRabbit F1) ----
 # A SQL-level EXECUTE raises a top-level START for itself and a second one for the
 # prepared statement. If the inner registration overwrote the outer's, the orphaned
 # entry fired at its deadline and then every 5 s, killing whatever the session ran at
-# that moment - forever, the session disconnected included.
-expect "mcp: PREPARE/EXECUTE runs under the floor" "$(mcp "PREPARE s FROM 'SELECT 1 INTO @x'; EXECUTE s; DEALLOCATE PREPARE s; SELECT 'done'")" "^done$"
-sleep 7  # an orphaned (buggy) entry fires at its 1 s deadline, then re-kills every 5 s
-# 15 sub-second statements in one packet span more than one 5 s re-kill tick: with an
-# orphaned ticket at least one is killed mid-statement (ERROR 1317). --force keeps the
-# client going after an error.
-burst=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch --force -e "$(yes 'SELECT SLEEP(0.4);' | head -15 | tr '\n' ' ')" 2>&1 | grep -v "Using a password")
+# that moment - forever, the session disconnected included. ONE streaming connection
+# spans PREPARE/EXECUTE/DEALLOCATE, the phase-1 marker, the client-side 7 s wait and
+# the 15-statement burst: an orphaned ticket retains THIS connection's id, so its
+# recurring KILLs land on the burst (ERROR 1317 mid-stream). CONNECTION_ID() printed
+# at both ends proves the burst ran on the same connection that ran PREPARE — a
+# second connection would hide the bug. --force keeps the client going after an error.
+f1_out=$(mktemp)
+{
+	printf 'SELECT CONNECTION_ID();\n'
+	printf "PREPARE s FROM 'SELECT 1 INTO @x';\nEXECUTE s;\nDEALLOCATE PREPARE s;\nSELECT 'phase1_done';\n"
+	sleep 7  # an orphaned (buggy) entry fires at its 1 s deadline, then re-kills every 5 s
+	printf 'SELECT CONNECTION_ID();\n'
+	yes 'SELECT SLEEP(0.4);' | head -15
+	printf "SELECT 'phase2_done';\n"
+} | docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch --force >"$f1_out" 2>&1
+# The client's "Using a password" warning rides stderr into the file: filter it before
+# extracting, or it would be mistaken for the first result row.
+phase1_cid=$(grep -v 'Using a password' "$f1_out" | sed -n '1p')
+phase2_cid=$(grep -v 'Using a password' "$f1_out" | sed -n '/^phase1_done$/{n;p;}')
+expect "mcp: PREPARE/EXECUTE burst phase 1 ran on a connection" "$phase1_cid" '^[0-9]+$'
+expect "mcp: PREPARE/EXECUTE burst ran on the SAME connection (ids equal)" "$phase2_cid" "^${phase1_cid:-none}$"
+if awk '/^phase1_done$/{p1=NR} /^phase2_done$/{p2=NR} END{exit !(p1 && p2 && p1<p2)}' "$f1_out"; then
+	ok "mcp: both phase markers present and ordered"
+else
+	bad "mcp: both phase markers present and ordered" "got: $(head -c 200 "$f1_out")"
+fi
 # SELECT SLEEP() returns 0: fifteen "0" rows and no error means no orphan re-killed one.
-if [ "$(printf '%s\n' "$burst" | grep -c '^0$')" = 15 ] && ! printf '%s' "$burst" | grep -q ERROR; then
+if [ "$(grep -cx '^0$' "$f1_out")" = 15 ] && ! grep -q '^ERROR' "$f1_out"; then
 	ok "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket"
 else
-	bad "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket" "got: $(printf '%s' "$burst" | head -c 200)"
+	bad "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket" "got: $(head -c 200 "$f1_out")"
 fi
+rm -f "$f1_out"
 # --- inner-end/outer-end ordering: the ticket belongs to the outermost statement, and
 # the session comes out of a killed EXECUTE cleanly watchable. One connection: EXECUTE
 # of a 2 s prepared statement under the 1 s floor (killed at the floor), then a 3 s
@@ -319,22 +465,24 @@ else
 	bad "mcp: EXECUTE ordering: both timed statements killed, session still usable" "took ${took}s got: $(printf '%s' "$ordered" | head -c 200)"
 fi
 # --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
-# 20 sessions each start DO SLEEP(30) under a raised 8 s floor. A startup barrier first
+# 20 sessions each start DO SLEEP(90) under a raised 8 s floor. A startup barrier first
 # proves all 20 statements are active at once (slow docker exec startup or early kills
 # must not make this a false pass), then every ticket comes due and the worker kills them
 # one after another, releasing each as soon as its own kill returns (a session's cleanup
-# does not wait for the batch's LATER tickets; kills stay sequential). This is stress
-# coverage only — the bounded time does not differentiate the release behaviour. The
-# 1 s floor is restored for the proxy test below.
+# does not wait for the batch's LATER tickets; kills stay sequential). Statements have a
+# 90 s natural end and must all stop well inside 30 s from launch — so a watchdog that
+# cancels only the first ticket (leaving the other 19 to end naturally) cannot pass.
+# This remains stress coverage only (the time bound does not differentiate per-ticket
+# release from batch release). The 1 s floor is restored for the proxy test below.
 sql "SET GLOBAL mcp.max_execution_time_ms = 8000" >/dev/null
 start=$(date +%s)
 for _ in $(seq 1 20); do
-	docker exec -d "$CNAME" sh -c 'exec mysql -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(30)"' >/dev/null 2>&1
+	docker exec -d "$CNAME" sh -c 'exec mysql -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(90)"' >/dev/null 2>&1
 done
 # Startup barrier: wait until all 20 statements are active at the same time.
 peak=0
 for _ in $(seq 1 150); do
-	peak=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(30)%'" | tr -d '[:space:]')
+	peak=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
 	[ "$peak" = 20 ] && break
 	sleep 0.2
 done
@@ -342,14 +490,60 @@ expect "20 simultaneous expiries: all 20 started and coexisted" "$peak" "^20$"
 # Every ticket is now due within seconds of its start; wait for all of them to stop.
 n=1
 for _ in $(seq 1 120); do
-	n=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(30)%'" | tr -d '[:space:]')
+	n=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
 	[ "$n" = 0 ] && break
 	sleep 0.5
 done
 took=$(($(date +%s) - start))
 expect "20 simultaneous expiries: all stopped" "$n" "^0$"
-if [ "$took" -le 30 ]; then ok "20 simultaneous expiries stopped within ${took}s"; else bad "20 simultaneous expiries stopped within ${took}s" "took too long"; fi
+if [ "$took" -lt 30 ]; then ok "20 simultaneous expiries stopped within ${took}s (well before 90s natural end)"; else bad "20 simultaneous expiries stopped within ${took}s" "took too long"; fi
 sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+# --- F5: mcp.enabled=OFF must not disable cancellation of already-admitted work ----------------
+# The watchdog's kill session is internal: while admission is closed (an operator's
+# containment switch), the guard must still let it connect and run its KILL QUERY, or
+# an in-flight statement runs uncancellable and the worker retries every tick forever.
+# The exemption is a thread_local flag RAII-scoped to kill_query: ordinary sessions,
+# the effective-account identity gate and KILL target restrictions are unchanged. The
+# floor is raised so the 90 s statement is still in flight when admission closes; the
+# statement's natural end is 90 s out, so "gone after the poll" alone proves nothing —
+# the check bounds the wall clock: the statement must be gone within 30 s of launch,
+# well inside its 90 s natural end. F5_OFF + the cleanup trap guarantee mcp.enabled=ON
+# is restored on every exit path.
+sql "SET GLOBAL mcp.max_execution_time_ms = 8000" >/dev/null
+f5_t0=$(date +%s)
+f5_deadline=$((f5_t0 + 25))
+docker exec -d "$CNAME" sh -c 'exec mysql -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(90)"' >/dev/null 2>&1
+f5_active=0
+for _ in $(seq 1 50); do
+	f5_active=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$f5_active" -ge 1 ] 2>/dev/null && break
+	sleep 0.2
+done
+expect "mcp.enabled OFF: the in-flight DO SLEEP(90) is active before the switch" "$f5_active" "^[1-9]"
+F5_OFF=1
+sql "SET GLOBAL mcp.enabled = OFF" >/dev/null
+# The statement must still be running AFTER admission closed: a slow host that lets the
+# 8 s floor kill it before the switch must fail this test rather than false-pass it.
+f5_active_off=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+# The registered ticket must still fire: the in-flight statement is killed within a
+# bounded window (the 8 s floor plus the kill round-trip; polling stops at 25 s).
+f5_stopped=1
+while [ "$(date +%s)" -lt "$f5_deadline" ]; do
+	f5_stopped=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$f5_stopped" = 0 ] && break
+	sleep 0.5
+done
+f5_took=$(($(date +%s) - f5_t0))
+if [ "$f5_active_off" -ge 1 ] 2>/dev/null && [ "$f5_stopped" = 0 ] && [ "$f5_took" -lt 30 ]; then
+	ok "mcp.enabled OFF: the in-flight DO SLEEP(90) is cancelled well before its 90 s natural end (${f5_took}s)"
+else
+	bad "mcp.enabled OFF: the in-flight statement is still cancelled" "active_after_off=$f5_active_off stopped=$f5_stopped took ${f5_took}s"
+fi
+denied "mcp.enabled OFF: a new MCP connection is refused while admission is closed" "$(mcp "SELECT 1")" "mcp.enabled"
+sql "SET GLOBAL mcp.enabled = ON" >/dev/null
+F5_OFF=0
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+expect "mcp.enabled ON again after the F5 test" "$(mcp "SELECT 1")" "^1$"
 # --- a proxy-authenticated session: the watchdog's KILL is denied 1095, logged once ----------
 # MySQL checks KILL against the target's LOGIN user. A session authenticated through a
 # proxy (login: sproxy, effective: mcpacc, an MCP account) can never be killed by the
