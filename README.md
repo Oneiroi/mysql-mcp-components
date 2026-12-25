@@ -18,6 +18,8 @@ mysql-mcp-server stays the primary product: it is the only option for MySQL 8.0,
 
 Install, settings, security model and tests: **[docs/MCP_COMPONENTS.md](docs/MCP_COMPONENTS.md)**.
 
+**Advisories:** [2026-12: `performance_schema` grants expose other sessions to MCP accounts](docs/advisories/2026-12-performance-schema-grants.md) (1.0.0; fixed by configuration).
+
 ## Tests
 
 CI (`.github/workflows/ci.yml`) runs:
