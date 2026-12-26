@@ -300,18 +300,17 @@ expect "mcp: SET@var and SELECT@var still work" "$(mcp "SET@a=7; SELECT@a")" "^7
 denied "mcp: reserved-word alias before a dot cannot hide a PFS table" "$(mcp 'USE performance_schema; SELECT COUNT(*) FROM (SELECT 1 a) AS `where` JOIN (SELECT 1 a) AS d ON where.a = d.a, threads')" "mcp.deny_system_schemas"
 expect "mcp: reserved-word alias before a dot still usable" "$(mcp 'USE performance_schema; SELECT where.a FROM (SELECT 7 a) AS `where`')" "^7$"
 # --- prepared statements and the charset guard ----------------------------------------------
-# A prepared statement is lexed with the charset in effect at PREPARE, and its text reaches
-# the guard only at EXECUTE, under the charset current then. The statement text is built in
-# a user variable from ASCII-only statements (CONCAT of hex literals), so nothing before
-# the EXECUTE holds a non-ASCII byte. Under gbk the bytes 27 E0 5C 5C 27 27 are a complete
-# string (E0 5C is one character, 5C 27 an escaped quote) and LOAD_FILE is code; read
-# byte-wise as utf8 the string ends at the second quote and LOAD_FILE sits inside the next
-# one. Without the fix both statements below run (LOAD_FILE returns NULL or the file: no
-# error 1290). The guard refuses prepared text holding non-ASCII bytes once the session has
-# had a client charset other than utf8.
+# A prepared statement is lexed with the charset in effect at PREPARE. SQL PREPARE s FROM @q
+# reaches the guard with original text and the session client charset, so under gbk the
+# client-charset gate refuses PREPARE itself (or the SET @q initializer under gbk) with label
+# scan_option; the gbk PREPARE gate check and PFS check below test those gates. Prepared text reaching
+# EXECUTE is checked by prepared_text_scan_unsafe once the session has had a non-utf8 or
+# unmeasured client charset: tested at EXECUTE by the swe7 check below, the parameter-value
+# check below, and binary_ps (COM_STMT_PREPARE raises no query event). $gbk_ps is built in a
+# user variable from ASCII-only SQL so SET @q holds no non-ASCII byte itself.
 gbk_ps="SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', LOAD_FILE(', 0x27, '/etc/hostname', 0x27, ')')"
-denied "mcp: PREPARE under gbk, EXECUTE under utf8mb4 cannot hide LOAD_FILE" "$(mcpu "SET NAMES gbk; $gbk_ps; PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
-denied "mcp: ... nor when only the PREPARE itself runs under gbk" "$(mcpu "$gbk_ps; SET NAMES gbk; PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
+denied "mcp: after swe7, pure-ASCII prepared text is refused at EXECUTE under utf8mb4" "$(mcpu "SET NAMES swe7; PREPARE s FROM 'SELECT 1'; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
+denied "mcp: SQL PREPARE from @q under gbk refused by client charset gate (read_only)" "$(mcpu "$gbk_ps; SET NAMES gbk; PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
 u_e=$(printf '\303\251')  # U+00E9 in utf8: two non-ASCII bytes, one character
 denied "mcp: after a non-utf8 charset, a non-ASCII parameter value in prepared text is refused" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; SET @v = '$u_e'; PREPARE s FROM 'SELECT CHAR_LENGTH(?)'; EXECUTE s USING @v")" "mcp.read_only"
 expect "mcp: after a non-utf8 charset, pure-ASCII prepared statements still run" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; PREPARE s FROM 'SELECT 7'; EXECUTE s")" "^7$"
@@ -425,11 +424,11 @@ denied "mcp: TRUNCATE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCA
 denied "mcp: TRUNCATE TABLE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCATE TABLE performance_schema.events_statements_history")" "mcp.deny_system_schemas"
 denied "mcp: UPDATE LOW_PRIORITY IGNORE over a PFS table with read_only OFF (LC-4)" "$(mcp "UPDATE LOW_PRIORITY IGNORE performance_schema.setup_consumers SET enabled = enabled WHERE 0")" "mcp.deny_system_schemas"
 denied "mcp: INSERT over a PFS table with read_only OFF (LC-4)" "$(mcp "INSERT performance_schema.setup_actors VALUES ('wa_lc4', '%', '%', 'YES', 'YES')")" "mcp.deny_system_schemas"
-# Same window: with mcp.read_only OFF the prepared-statement charset rule is reported by
-# mcp.deny_system_schemas. Under gbk the text is SELECT '<one string>', COUNT(*) FROM
-# performance_schema.threads; read as utf8 the table name sits inside a string. mcp still
-# holds SELECT ON performance_schema.* here, so a guard failure returns a row.
-denied "mcp: PREPARE under gbk, EXECUTE under utf8mb4 cannot hide a PFS read (read_only OFF)" "$(mcpu "SET NAMES gbk; SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', COUNT(*) FROM performance_schema.threads'); PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.deny_system_schemas"
+# Same window: with mcp.read_only OFF a refusal at the gbk SET @q initializer is labelled
+# scan_option = mcp.deny_system_schemas. SQL PREPARE under gbk is refused at PREPARE itself
+# (live-verified); EXECUTE-time refusal of gbk-hidden PFS text is covered by binary_ps. mcp
+# still holds SELECT ON performance_schema.* here, so a guard failure returns a row.
+denied "mcp: gbk SET @q initializer refused under mcp.deny_system_schemas (read_only OFF)" "$(mcpu "SET NAMES gbk; SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', COUNT(*) FROM performance_schema.threads'); PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.deny_system_schemas"
 sql "SET GLOBAL mcp.read_only = ON" >/dev/null
 expect "mcp.read_only restored after LC-4 checks" "$(mcp "SELECT @@mcp.read_only")" "^1$"
 

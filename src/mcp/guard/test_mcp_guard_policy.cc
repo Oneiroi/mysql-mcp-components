@@ -152,6 +152,12 @@ int main() {
       {"set_option", "SET max_execution_time=1000", false},
       {"set_option", "SET @@session.max_execution_time = 999, sql_mode = ''", false},
       {"set_option", "SET @max_execution_time = 0", false},  // a user variable
+      {"set_option", "SET @`max_execution_time` = 0", false},
+      {"set_option", "SET @\"max_execution_time\" = 0", false},
+      {"set_option", "SET @`MAX_EXECUTION_TIME` = 0", false},
+      {"set_option", "SET @@`max_execution_time` = 0", true},
+      {"set_option", "SET @@session.`max_execution_time` = 0", true},
+      {"set_option", "SET @@\"max_execution_time\" = 0", true},
       {"set_option", "SET sql_mode = ''", false},
       {"set_option", "SET SESSION max_execution_time = 0", true},
       {"set_option", "SET max_execution_time = 5000", true},

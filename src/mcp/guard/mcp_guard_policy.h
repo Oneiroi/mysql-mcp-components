@@ -682,7 +682,10 @@ inline bool set_raises_time_limit(const std::vector<Token> &t, unsigned long lon
     // The variable name may be quoted: SET `max_execution_time` = 0,
     // SET @@session.`max_execution_time` = 0 and SET @@`max_execution_time` = 0 all
     // assign the system variable.
-    const bool name = (t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
+    const bool user_var_quoted = t[i].kind == Token::kQuotedIdent && i >= 1 &&
+                                 t[i - 1].kind == Token::kWord && t[i - 1].text == "@";
+    const bool name = !user_var_quoted &&
+                      (t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
                       ieq(t[i].text, "MAX_EXECUTION_TIME");
     if (!name && !(t[i].kind == Token::kWord && t[i].text == "@@MAX_EXECUTION_TIME")) continue;
     size_t j = i + 1;
