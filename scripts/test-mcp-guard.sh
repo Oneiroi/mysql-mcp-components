@@ -426,9 +426,40 @@ denied "mcp: UPDATE LOW_PRIORITY IGNORE over a PFS table with read_only OFF (LC-
 denied "mcp: INSERT over a PFS table with read_only OFF (LC-4)" "$(mcp "INSERT performance_schema.setup_actors VALUES ('wa_lc4', '%', '%', 'YES', 'YES')")" "mcp.deny_system_schemas"
 # Same window: with mcp.read_only OFF a refusal at the gbk SET @q initializer is labelled
 # scan_option = mcp.deny_system_schemas. SQL PREPARE under gbk is refused at PREPARE itself
-# (live-verified); EXECUTE-time refusal of gbk-hidden PFS text is covered by binary_ps. mcp
-# still holds SELECT ON performance_schema.* here, so a guard failure returns a row.
+# (live-verified); EXECUTE-time PFS refusal with read_only OFF is tested by binary_pfs below.
+# mcp still holds SELECT ON performance_schema.* here, so a guard failure returns a row.
 denied "mcp: gbk SET @q initializer refused under mcp.deny_system_schemas (read_only OFF)" "$(mcpu "SET NAMES gbk; SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', COUNT(*) FROM performance_schema.threads'); PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.deny_system_schemas"
+# Binary-protocol PFS variant with read_only OFF: COM_STMT_PREPARE raises no query event and
+# must succeed, charset switch to utf8mb4 must succeed, and refusal must occur at EXECUTE
+# with 1290 naming mcp.deny_system_schemas. Non-vacuous: mcp still holds SELECT ON
+# performance_schema.* here (revoked below), so an unrefused EXECUTE prints EXECUTE_RAN.
+binary_pfs=$(docker run --rm -e MCP_TEST_PWD="$MCP_PASS" --network "container:$CNAME" python:3.12-slim sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore mysql-connector-python==26.7.0 >/dev/null 2>&1 && python -c \"
+import os, mysql.connector
+c = mysql.connector.connect(host='127.0.0.1', user='mcp', password=os.environ['MCP_TEST_PWD'], use_pure=True, charset='utf8mb4')
+def q(s):
+    cur = c.cursor(); cur.execute(s); cur.close()
+try:
+    q('SET NAMES gbk')
+    try:
+        p = c.cmd_stmt_prepare(b'SELECT \\x27\\xe0\\x5c\\x5c\\x27\\x27 AS a, COUNT(*) AS b FROM performance_schema.threads')
+    except Exception as e:
+        print('PREPARE_FAILED', type(e).__name__, str(e))
+    else:
+        try:
+            q('SET NAMES utf8mb4')
+        except Exception as e:
+            print('SWITCH_FAILED', getattr(e, 'errno', '?'))
+        else:
+            try:
+                c.cmd_stmt_execute(p['statement_id'], data=(), parameters=p['parameters'])
+                print('EXECUTE_RAN')
+            except mysql.connector.Error as e:
+                print('exec_errno=' + str(e.errno), 'opt=' + str('mcp.deny_system_schemas' in str(e)))
+finally:
+    try: c.close()
+    except Exception: pass
+\"" 2>&1 | tail -1)
+expect "mcp: binary protocol PFS text prepared under gbk refused at EXECUTE (read_only OFF)" "$binary_pfs" "^exec_errno=1290 opt=True$"
 sql "SET GLOBAL mcp.read_only = ON" >/dev/null
 expect "mcp.read_only restored after LC-4 checks" "$(mcp "SELECT @@mcp.read_only")" "^1$"
 
