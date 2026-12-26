@@ -1769,6 +1769,75 @@ int main() {
     expect_sys("select", "SELECT @@sys.x, @sys.y", "d1", true, false);
   }
 
+  // ----- CodeRabbit thread 5055478781: latin1 0xA0 token-split regressions ----------------
+  // ctype-latin1.cc gives 0xA0 the same ctype table value as space 0x20, so a server under
+  // SET NAMES latin1 splits tokens at 0xA0 where the byte-wise lexer (is_ident_char: bytes
+  // >= 0x80 are word characters) glues them into one word. Each statement below must be
+  // denied with mcp.read_only under latin1 (both the charset pre-check layer and the text
+  // scan), and the same bytes must stay safe to scan under utf8mb4.
+  {
+    const std::string cases[] = {
+        std::string("SELECT") + "\xa0" + "LOAD_FILE('/etc/hostname')",
+        std::string("SELECT 1 FROM t FOR") + "\xa0" + "UPDATE",
+        std::string("SELECT 1 INTO") + "\xa0" + "OUTFILE '/tmp/mcp_guard_unit_only.outfile'",
+    };
+    // The exact complete word the byte-wise lexer must glue 0xA0 into (tokenize upper-cases
+    // words; these are already upper-case). A token merely CONTAINING 0xA0 would also hold
+    // if the lexer split FOR, 0xA0, UPDATE into separate tokens, so the check is equality
+    // against the whole expected glued kWord.
+    const std::string expected_glued[] = {
+        std::string("SELECT") + "\xa0" + "LOAD_FILE",
+        std::string("FOR") + "\xa0" + "UPDATE",
+        std::string("INTO") + "\xa0" + "OUTFILE",
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+      const std::string &q = cases[ci];
+      // Sanity: byte 0xA0 present exactly once, and the byte-wise lexer glues it into a
+      // word (one token holds it) where the latin1 server would split.
+      size_t a0 = 0;
+      for (char c : q)
+        if (static_cast<unsigned char>(c) == 0xA0) ++a0;
+      if (a0 != 1) {
+        std::printf("FAIL latin1 <A0> case %zu: expected exactly one 0xA0 byte, got %zu\n", ci, a0);
+        ++failures;
+      }
+      const std::vector<Token> toks = tokenize(q.data(), q.size(), true, false, 80411);
+      bool found_glued = false;
+      for (const auto &tk : toks)
+        if (tk.kind == Token::kWord && tk.text == expected_glued[ci]) found_glued = true;
+      if (!found_glued) {
+        std::printf("FAIL latin1 <A0> case %zu: byte-wise lexer did not produce expected "
+                    "glued kWord\n",
+                    ci);
+        ++failures;
+      }
+      // Layer 1: the statement-callback charset refusal refuses it before any text scan.
+      if (!client_charset_refused("latin1", q.data(), q.size())) {
+        std::printf("FAIL latin1 <A0> case %zu: client_charset_refused did not refuse it\n", ci);
+        ++failures;
+      }
+      // Layer 2: read_only_violation denies it with mcp.read_only.
+      const char *w = read_only_violation("select", q.data(), q.size(), 80411, "latin1");
+      if (w == nullptr || std::string_view(w) != "mcp.read_only") {
+        std::printf("FAIL latin1 <A0> case %zu: read_only_violation did not deny with "
+                    "mcp.read_only\n",
+                    ci);
+        ++failures;
+      }
+      // The rule is charset-specific: the same bytes are safe to scan under utf8mb4.
+      if (charset_text_scan_unsafe("utf8mb4", q.data(), q.size())) {
+        std::printf("FAIL latin1 <A0> case %zu: utf8mb4 flagged the bytes unsafe to scan\n", ci);
+        ++failures;
+      }
+    }
+    // Positive control: pure ASCII under latin1 is still allowed, so the denials above
+    // are not vacuous.
+    if (read_only_violation("select", "SELECT 1", 8, 80411, "latin1") != nullptr) {
+      std::printf("FAIL latin1 <A0>: pure-ASCII SELECT 1 denied under latin1\n");
+      ++failures;
+    }
+  }
+
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }
