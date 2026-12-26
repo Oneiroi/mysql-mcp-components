@@ -1315,7 +1315,7 @@ int main() {
     }
     // Safe charsets and default arg keep ordinary non-ASCII strings allowed when clean.
     const std::string clean_nonascii = std::string("SELECT '") + "\xc3\xa9" + "'";
-    for (const char *cs : {"utf8mb4", "latin1", "gb2312", "ujis", "euc_kr", ""}) {
+    for (const char *cs : {"utf8mb4", "utf8mb3", "utf8", "UTF8MB4", ""}) {
       if (read_only_violation("select", clean_nonascii.data(), clean_nonascii.size(), 80411, cs) != nullptr ||
           read_only_violation("select", clean_nonascii.data(), clean_nonascii.size(), 80411) != nullptr) {
         std::printf("FAIL clean non-ASCII string wrongly denied for charset %s\n", cs); ++failures;
@@ -1331,6 +1331,144 @@ int main() {
         charset_text_scan_unsafe("gbk", "SELECT 1", 8) ||
         charset_text_scan_unsafe("utf8mb4", gbk_payload.data(), gbk_payload.size())) {
       std::printf("FAIL charset_text_scan_unsafe predicate mismatch\n"); ++failures;
+    }
+  }
+
+  // ----- Review of PR 19: the tokenizer must lex numbers as the server does ---------------
+  {
+    const auto toks = [](const char *q) {
+      std::string out;
+      for (const Token &tk : tokenize(q, std::strlen(q))) {
+        if (!out.empty()) out.push_back(' ');
+        out += tk.text;
+      }
+      return out;
+    };
+    const auto expect_toks = [&](const char *q, const char *want) {
+      const std::string got = toks(q);
+      if (got != want) {
+        std::printf("FAIL tokens %-30s got [%s] want [%s]\n", q, got.c_str(), want);
+        ++failures;
+      }
+    };
+    // sql_lex.cc MY_LEX_NUMBER_IDENT / MY_LEX_INT_OR_REAL / MY_LEX_REAL: a float or decimal
+    // literal ends at its last digit; letters right after it start a new token.
+    expect_toks("1e5FROM", "1E5 FROM");
+    expect_toks("1E+5FROM", "1E+5 FROM");
+    expect_toks("1e-5FROM", "1E-5 FROM");
+    expect_toks("1.5FROM", "1.5 FROM");
+    expect_toks("1.FROM", "1. FROM");
+    expect_toks(".5FROM", ".5 FROM");
+    expect_toks("1.5e3FROM", "1.5E3 FROM");
+    expect_toks(".5e-3FROM", ".5E-3 FROM");
+    expect_toks("0x41.5FROM", "0X41 .5 FROM");
+    expect_toks("0b01.5FROM", "0B01 .5 FROM");
+    expect_toks("1e5e5", "1E5 E5");
+    expect_toks("1e5.5x", "1E5 .5 X");
+    // ...but a digit-led word that is not a number is one identifier.
+    expect_toks("1FROM", "1FROM");
+    expect_toks("1eFROM", "1EFROM");
+    expect_toks("1e+FROM", "1E + FROM");
+    expect_toks("0xZZ", "0XZZ");
+    expect_toks("0x41FROM", "0X41FROM");
+    expect_toks("0b012", "0B012");
+    expect_toks("0X41.5a", "0X41 . 5A");  // only lower-case 0x is a hex number
+    expect_toks("a1e5FROM", "A1E5FROM");
+    expect_toks("123", "123");
+    expect_toks("1 . 5", "1 . 5");
+    // Right after "identifier." the server reads an identifier, never a number.
+    expect_toks("t.1e5FROM", "T . 1E5FROM");
+    expect_toks("t.5.1e5x", "T . 5 . 1E5X");
+    expect_toks("t .5FROM", "T .5 FROM");
+    expect_toks("`t`.5FROM", "t .5 FROM");
+    expect_toks("`t`.x5", "t . X5");
+    // MY_LEX_REAL with no digit after the exponent: the literal is dropped and only the
+    // character after it is returned.
+    expect_toks("a 1.e.b", "A . B");
+    expect_toks("a 1.E+.b", "A . B");
+    expect_toks("a 1.5e-.b", "A . B");
+    expect_toks("`a`.5e.b", "a . B");
+    expect_toks("a .5e(b)", "A ( B )");
+    expect_toks("a 1.e.5x", "A . 5X");
+    expect_toks("1.e", "");
+    // The first '-' is the exponent's sign and goes with the literal; what follows is
+    // returned, or starts a "-- " comment exactly as MY_LEX_CHAR decides.
+    expect_toks("1.e--x", "- X");
+    expect_toks("1.e-- x\ny", "- X Y");
+    expect_toks("1.e--- x\ny", "Y");
+  }
+  // Finding 2: a dropped incomplete-exponent literal between schema, dot and table.
+  expect_pfs("SELECT * FROM performance_schema 1.e.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM performance_schema 1.E+.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM performance_schema .5e-.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM `performance_schema`.5e.threads", "d1", true, true);
+  expect_pfs("SELECT * FROM performance_schema 1.e.`threads`", "d1", true, true);
+  expect_pfs("SELECT * FROM performance_schema 1.e.global_status", "d1", true, false);
+  expect_ro("select", "SELECT LOAD_FILE 1.e('/etc/hostname')", true);
+  expect_ro("select", "SELECT LOAD_FILE .5e+('/etc/hostname')", true);
+  expect_ro("select", "SELECT `LOAD_FILE`.5E('/etc/hostname')", true);
+  // Finding 3: a keyword written directly after a numeric literal.
+  expect_pfs("SELECT 1e5FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1E-5FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1.5FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1.FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT .5FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1.5e3FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1 FROM d1.t WHERE a=1.5AND 1 IN (SELECT 1e0FROM threads)", "performance_schema", true, true);
+  expect_pfs("SELECT 1e5FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT 1e5FROM global_status", "performance_schema", true, false);
+  expect_pfs("SELECT t.1e5FROM FROM d1.t", "performance_schema", true, false);
+  expect_pfs("SELECT 1e5FROM threads", "d1", true, false);
+  expect_ro("select", "SELECT 1.5INTO OUTFILE '/tmp/x'", true);
+  expect_ro("select", "SELECT 1e0INTO DUMPFILE '/tmp/x'", true);
+  expect_ro("select", "SELECT * FROM t WHERE a=1e0FOR UPDATE", true);
+  expect_ro("select", "SELECT * FROM t WHERE a=.5FOR SHARE", true);
+  expect_ro("select", "SELECT * FROM t WHERE a=1.LOCK IN SHARE MODE", true);
+  expect_ro("select", "SELECT 1.5, 1e5, .5, 0x41, 1.e5 FROM t WHERE a=1.5", false);
+  // Finding 7: DELETE ... USING introduces table references, parenthesized or not; a
+  // join's USING (columns) does not.
+  expect_pfs("DELETE FROM d1.t USING threads JOIN d1.t ON 1=1", "performance_schema", true, true);
+  expect_pfs("DELETE FROM d1.t USING d1.t JOIN threads ON 1=1", "performance_schema", true, true);
+  expect_pfs("DELETE FROM d1.t USING d1.t, threads", "performance_schema", true, true);
+  expect_pfs("DELETE FROM d1.t USING (threads JOIN d1.t ON 1=1)", "performance_schema", true, true);
+  expect_pfs("DELETE FROM d1.t, d1.u USING (d1.t, threads) WHERE 1=1", "performance_schema", true, true);
+  expect_pfs("DELETE LOW_PRIORITY FROM d1.t USING threads", "performance_schema", true, true);
+  expect_pfs("DELETE FROM d1.t USING threads", "d1", true, false);
+  expect_pfs("DELETE FROM d1.t USING d1.t JOIN d1.u USING (threads)", "performance_schema", true, false);
+  expect_pfs("DELETE FROM d1.t USING d1.t JOIN d1.u USING (id), threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.a JOIN d1.b USING (threads)", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.a JOIN d1.b USING (id), threads", "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.a STRAIGHT_JOIN d1.b USING (threads)", "performance_schema", true, false);
+  {
+    // Finding 4: every client charset but utf8 can lex a high byte differently from the
+    // byte-wise scan. latin1 reads 0xA0 as whitespace, so FROM<A0>performance_schema.threads
+    // and LOAD_FILE<A0>( are two server tokens each.
+    const std::string pfs_a0 = std::string("SELECT * FROM") + "\xa0" + "performance_schema.threads";
+    const std::string file_a0 = std::string("SELECT LOAD_FILE") + "\xa0" + "('/etc/hostname')";
+    const std::string clean = std::string("SELECT '") + "\xc3\xa9" + "'";
+    for (const char *cs : {"latin1", "LATIN1", "latin2", "cp1251", "ascii", "binary", "gb2312",
+                           "ujis", "euckr", "gbk"}) {
+      if (!charset_text_scan_unsafe(cs, pfs_a0.data(), pfs_a0.size())) {
+        std::printf("FAIL charset %s: non-ASCII statement not flagged unsafe to scan\n", cs); ++failures;
+      }
+      const char *w = read_only_violation("select", file_a0.data(), file_a0.size(), 80411, cs);
+      if (w == nullptr || std::string_view(w) != "mcp.read_only") {
+        std::printf("FAIL charset %s: LOAD_FILE<A0>( not denied\n", cs); ++failures;
+      }
+      if (read_only_violation("select", clean.data(), clean.size(), 80411, cs) == nullptr) {
+        std::printf("FAIL charset %s: non-ASCII statement allowed\n", cs); ++failures;
+      }
+      if (charset_text_scan_unsafe(cs, "SELECT 1", 8) ||
+          read_only_violation("select", "SELECT 1", 8, 80411, cs) != nullptr ||
+          read_only_violation("set_option", "SET NAMES utf8mb4", 16, 80411, cs) != nullptr) {
+        std::printf("FAIL charset %s: pure-ASCII statement denied\n", cs); ++failures;
+      }
+    }
+    for (const char *cs : {"utf8mb4", "utf8mb3", "utf8", "UTF8MB4"}) {
+      if (charset_text_scan_unsafe(cs, clean.data(), clean.size()) ||
+          read_only_violation("select", clean.data(), clean.size(), 80411, cs) != nullptr) {
+        std::printf("FAIL charset %s: clean non-ASCII string denied\n", cs); ++failures;
+      }
     }
   }
 

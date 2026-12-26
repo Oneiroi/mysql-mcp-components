@@ -22,12 +22,15 @@
 // skipped, but the body of an executable comment (/*! ... */) is code — except when a
 // server_version is supplied and the comment's version marker (5 or 6 digits) exceeds
 // it: then the server skips the body, and so does the tokenizer.
+// Numbers are read as the server's lexer reads them (see tokenize): a numeric literal
+// ends at its last digit, so a keyword written directly after it is its own token.
 
 #ifndef MCP_GUARD_POLICY_H
 #define MCP_GUARD_POLICY_H
 
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -52,6 +55,15 @@ inline bool is_word_char(char c) {
          c == '@' || (static_cast<unsigned char>(c) >= 0x80);
 }
 
+// The server lexer's identifier characters (sql_lex.cc ident_map): what ends a number
+// and what may follow an identifier's '.'. Unlike is_word_char, '@' is not one.
+inline bool is_ident_char(char c) {
+  return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' ||
+         (static_cast<unsigned char>(c) >= 0x80);
+}
+
+inline bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
 // Tokenizes SQL text: words, `quoted identifiers` and single punctuation characters.
 // String literals ('...', "...") and comments (-- , #, /* */, optimizer hints /*+ */) are
 // skipped. Only MySQL's /*! ... */ is executable on Oracle MySQL; MariaDB's
@@ -69,11 +81,66 @@ inline bool is_word_char(char c) {
 // server_version (e.g. MYSQL_VERSION_ID) enables version-gated skipping of executable
 // comments; 0 (the default) never skips a body, so callers that cannot name the server
 // version keep every executable body as code.
+//
+// Numeric literals follow sql_lex.cc (MY_LEX_NUMBER_IDENT, MY_LEX_INT_OR_REAL,
+// MY_LEX_REAL, MY_LEX_REAL_OR_POINT; identical on 8.4, 9.7 and 26.10) and come out as
+// ONE kWord token each, the decimal point included:
+//   - 123, 1.5, 1., .5, 1e5, 1E-5, 1.5e3, 0x41 and 0b01 end at their last digit, so in
+//     "1e5FROM", "1.5FROM" or ".5FROM" the keyword is a separate token. Reading the whole
+//     run as one word hid FROM, INTO OUTFILE and FOR UPDATE from every scan.
+//   - A digit-led run that is not a number (1FROM, 1eFROM, 0xZZ, 0x41FROM) is one
+//     identifier, as on the server.
+//   - Directly after "identifier." the server reads an identifier, never a number
+//     (MY_LEX_IDENT_SEP -> MY_LEX_IDENT_START): t.1e5FROM is t . `1e5FROM`. A '.' that
+//     does not touch an unquoted identifier (after a space, a comment, a quoted name or
+//     a number) starts a decimal when a digit follows.
+//   - MY_LEX_REAL with an exponent that has no digit ("1.e", ".5E+", "1.5e-" followed by
+//     a non-digit) returns no literal at all: the server drops it and returns only the
+//     next character as a single-character token. The tokenizer does the same, so
+//     "performance_schema 1.e.threads" is performance_schema . threads and
+//     "LOAD_FILE 1.e(" is LOAD_FILE ( here too.
 inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escapes = true,
                                    bool ansi_quotes = false, unsigned long server_version = 0) {
   std::vector<Token> out;
   size_t i = 0;
   bool in_exec_comment = false;
+  // Offset just past the last unquoted identifier word: a '.' exactly there, followed by
+  // an identifier character, is the server's identifier separator.
+  size_t ident_end = static_cast<size_t>(-1);
+  bool force_ident = false;  // the next word directly follows an identifier separator
+  const auto push_word = [&](size_t from, size_t to) {
+    std::string w;
+    for (size_t k = from; k < to; ++k)
+      w.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(s[k]))));
+    out.push_back({Token::kWord, std::move(w), std::string(s + from, to - from)});
+  };
+  // MY_LEX_REAL: the number starts at `from`, `dot` is its decimal point.
+  const auto lex_real = [&](size_t from, size_t dot) {
+    size_t q = dot + 1;
+    while (q < n && is_ascii_digit(s[q])) ++q;
+    if (q < n && (s[q] == 'e' || s[q] == 'E')) {
+      size_t r = q + 1;
+      if (r < n && (s[r] == '-' || s[r] == '+')) ++r;
+      if (r < n && is_ascii_digit(s[r])) {
+        while (r < n && is_ascii_digit(s[r])) ++r;
+        push_word(from, r);
+        i = r;
+        return;
+      }
+      // No digit after the exponent: the literal (sign included) is dropped and the
+      // character at r is returned as a single-character token (MY_LEX_CHAR), whatever
+      // it is. '-' is left to the main loop, which applies the same "-- " comment test
+      // MY_LEX_CHAR does and otherwise returns '-'.
+      i = r;
+      if (r < n && s[r] != '-') {
+        out.push_back({Token::kPunct, std::string(1, s[r])});
+        i = r + 1;
+      }
+      return;
+    }
+    push_word(from, q);
+    i = q;
+  };
   while (i < n) {
     const char c = s[i];
     if (std::isspace(static_cast<unsigned char>(c))) {
@@ -210,15 +277,62 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       out.push_back({Token::kQuotedIdent, ident});
       continue;
     }
-    if (is_word_char(c)) {
-      std::string w;
-      std::string ow;
-      while (i < n && is_word_char(s[i])) {
-        w.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(s[i]))));
-        ow.push_back(s[i]);
+    if (c == '.') {
+      if (i == ident_end && i + 1 < n && is_ident_char(s[i + 1])) {
+        out.push_back({Token::kPunct, "."});  // identifier separator: an identifier follows
         ++i;
+        force_ident = true;
+        continue;
       }
-      out.push_back({Token::kWord, std::move(w), std::move(ow)});
+      if (i + 1 < n && is_ascii_digit(s[i + 1])) {
+        lex_real(i, i);  // MY_LEX_REAL_OR_POINT: .5
+        continue;
+      }
+    }
+    if (is_ascii_digit(c) && !force_ident) {
+      // MY_LEX_NUMBER_IDENT. Anything not recognised as a number below falls through to
+      // the word loop and is one identifier.
+      if (c == '0' && i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'b')) {
+        size_t q = i + 2;
+        if (s[i + 1] == 'x')
+          while (q < n && std::isxdigit(static_cast<unsigned char>(s[q]))) ++q;
+        else
+          while (q < n && (s[q] == '0' || s[q] == '1')) ++q;
+        if (q - i >= 3 && !(q < n && is_ident_char(s[q]))) {  // HEX_NUM / BIN_NUM
+          push_word(i, q);
+          i = q;
+          continue;
+        }
+      } else {
+        size_t q = i;
+        while (q < n && is_ascii_digit(s[q])) ++q;
+        if (!(q < n && is_ident_char(s[q]))) {
+          if (q < n && s[q] == '.') {
+            lex_real(i, q);  // 1.5, 1., 1.5e3, or a dropped 1.e
+          } else {
+            push_word(i, q);  // integer
+            i = q;
+          }
+          continue;
+        }
+        if (s[q] == 'e' || s[q] == 'E') {
+          size_t r = q + 1;
+          if (r + 1 < n && (s[r] == '+' || s[r] == '-') && is_ascii_digit(s[r + 1])) ++r;
+          if (r < n && is_ascii_digit(s[r])) {  // 1e5, 1e+5: FLOAT_NUM
+            while (r < n && is_ascii_digit(s[r])) ++r;
+            push_word(i, r);
+            i = r;
+            continue;
+          }
+        }
+      }
+    }
+    if (is_word_char(c)) {
+      const size_t from = i;
+      while (i < n && is_word_char(s[i])) ++i;
+      push_word(from, i);
+      ident_end = i;
+      force_ident = false;
       continue;
     }
     out.push_back({Token::kPunct, std::string(1, c)});
@@ -338,7 +452,8 @@ inline bool hides_table_reads(std::string_view cmd, const char *query, size_t le
 // Client charsets in which 0x5C ('\\') can be the trail byte of a multibyte
 // character (live-verified on 8.4.11 for all five; gb2312/ujis/euc_kr/latin1/utf8mb4
 // cannot). Under these charsets a byte-wise lexer that treats 0x5C as an escape can
-// lose a closing quote and hide SQL the server executes (e.g. LOAD_FILE).
+// lose a closing quote and hide SQL the server executes (e.g. LOAD_FILE). They are one
+// reason charset_text_scan_unsafe refuses non-ASCII text outside utf8, not the only one.
 inline bool charset_has_backslash_trail(std::string_view cs) {
   return ieq(cs, "gbk") || ieq(cs, "gb18030") || ieq(cs, "big5") ||
          ieq(cs, "sjis") || ieq(cs, "cp932");
@@ -350,12 +465,27 @@ inline bool has_non_ascii_bytes(const char *s, size_t n) {
   return false;
 }
 
-// True when a byte-wise SQL text scan cannot be trusted for this session statement:
-// the client charset has 0x5C trail bytes and the statement contains non-ASCII bytes.
-// Pure-ASCII statements contain no multibyte lead byte and lex identically.
+// The client charsets whose lexing of non-ASCII bytes matches the byte-wise scan: in
+// utf8 every byte >= 0x80 belongs to a multibyte character, never whitespace, never a
+// quote or backslash, and the tokenizer reads it as a word character too.
+inline bool charset_is_utf8(std::string_view cs) {
+  return ieq(cs, "utf8mb4") || ieq(cs, "utf8mb3") || ieq(cs, "utf8");
+}
+
+// True when a byte-wise SQL text scan cannot be trusted for this session statement: the
+// statement contains non-ASCII bytes and the client charset is anything but utf8.
+// The 0x5C-trail charsets (charset_has_backslash_trail) can lose a closing quote; the
+// single-byte charsets give high bytes a class of their own: latin1 reads 0xA0 as
+// whitespace (and as the space that makes "--" a comment), so FROM<A0>name or
+// LOAD_FILE<A0>( are two server tokens where the scan sees one word. Rather than carry
+// a ctype table per charset, every non-utf8 charset is refused non-ASCII text.
+// Pure-ASCII statements lex identically in every client charset the server accepts.
+// An empty charset means the caller named none and gets no charset check; the
+// component never passes one (it refuses when the session charset cannot be read).
 inline bool charset_text_scan_unsafe(std::string_view client_charset, const char *query,
                                      size_t len) {
-  return charset_has_backslash_trail(client_charset) && has_non_ascii_bytes(query, len);
+  if (client_charset.empty() || charset_is_utf8(client_charset)) return false;
+  return has_non_ascii_bytes(query, len);
 }
 
 inline const char *read_only_violation(std::string_view cmd, const char *query, size_t len,
@@ -658,27 +788,19 @@ struct ScanFrame {
   std::string cte_pending;      // CTE name whose body is open / being added
   size_t scope_mark = 0;        // scopes.size() at frame creation, for pop cleanup
   bool in_join_cond = false;    // inside an ON join condition within kClTableList
+  bool join_seen = false;       // a JOIN followed the frame's last FROM
+  bool delete_seen = false;     // the frame's statement has a DELETE keyword
 };
 
 // True when token i is the right side of a dot: a dotted word is an identifier
 // (db.FROM, t.SELECT), never a clause keyword or a CTE keyword (LC-6).
-// A dot immediately after an unquoted run of pure ASCII digits is a decimal point
-// in a trailing-dot decimal literal (DECIMAL_NUM like 1. or 123...890.), never the
-// server's MY_LEX_IDENT_SEP dot: sql_lex.cc MY_LEX_NUMBER_IDENT routes '.' into
-// MY_LEX_INT_OR_REAL which consumes the dot into the number, leaving next_state at
-// MY_LEX_START so the next word is a keyword (e.g. FROM/JOIN), not a forced IDENT.
-// Pure-digit tokens can never be unquoted identifiers in MySQL. Length-unbounded
-// character check (no 18-digit cap like all_digits), O(token length) overall O(n).
-inline bool decimal_point_before(const Token &tk) {
-  if (tk.kind != Token::kWord || tk.text.empty()) return false;
-  for (char c : tk.text)
-    if (c < '0' || c > '9') return false;
-  return true;
-}
-
+// A decimal point is never a "." token: tokenize() reads a number the way the server
+// does and keeps its point inside the number token ("1.FROM" is the tokens 1. and FROM,
+// so FROM stays a keyword). A "." token after an all-digit token is therefore a real
+// separator ("1 .x", or t.5.x where 5 is an identifier) and the word after it an
+// identifier, as on the server (MY_LEX_IDENT_SEP -> MY_LEX_IDENT_START).
 inline bool dotted_at(const std::vector<Token> &t, size_t i) {
-  return i > 0 && t[i - 1].kind == Token::kPunct && t[i - 1].text == "." &&
-         !(i >= 2 && decimal_point_before(t[i - 2]));
+  return i > 0 && t[i - 1].kind == Token::kPunct && t[i - 1].text == ".";
 }
 
 // SQL keyword match: case-insensitive (MySQL keywords are; the tokenizer upper-cases
@@ -765,7 +887,10 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
   size_t stmt_start = 0;
   while (i < t.size()) {
     const Token &tk = t[i];
-    if (tk.kind == Token::kPunct && tk.text == ";") stmt_start = i + 1;
+    if (tk.kind == Token::kPunct && tk.text == ";") {
+      stmt_start = i + 1;
+      frames.front().delete_seen = false;
+    }
     ScanFrame &f = frames.back();
     const bool dotted_i = dotted_at(t, i);
 
@@ -1013,6 +1138,7 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
         f.clause = ScanFrame::kClTableList;
         f.expect_factor = true;
         f.in_join_cond = false;
+        f.join_seen = kw_is(tk, "JOIN");
       } else if (kw_is(tk, "STRAIGHT_JOIN")) {
         // STRAIGHT_JOIN is both a select option (query_spec_option: SELECT STRAIGHT_JOIN
         // [DISTINCT...] ...) and a join operator (inner_join_type: t1 STRAIGHT_JOIN t2).
@@ -1023,16 +1149,30 @@ inline ScanCtx scan_context(const std::vector<Token> &t, bool case_insensitive_c
           f.clause = ScanFrame::kClTableList;
           f.expect_factor = true;
           f.in_join_cond = false;
+          f.join_seen = true;
         }
       } else if (kw_is(tk, "SELECT")) {
         f.clause = ScanFrame::kClSelect;
         f.expect_factor = false;
+      } else if (kw_is(tk, "DELETE")) {
+        f.delete_seen = true;  // no clause change: FROM (or the target list) follows
       } else if (kw_is(tk, "ON") || kw_is(tk, "USING")) {
         // A join condition: expression follows, but a comma at this level still
         // separates tables (the grammar's table_reference_list continues after ON).
+        // DELETE FROM tbl[, tbl] USING table_references: this USING introduces table
+        // references (a name, a join, or either in parentheses), not a column list. It
+        // is the USING of a DELETE that no JOIN precedes since FROM: the target list
+        // before it holds only names and commas, while a join's USING (columns) always
+        // follows a JOIN in the same frame. Arming the factor makes the next name, or a
+        // "(" opening a table frame, a table position.
         if (f.clause == ScanFrame::kClTableList) {
-          f.expect_factor = false;
-          f.in_join_cond = kw_is(tk, "ON");  // ON condition starts; USING list is not ON expr
+          if (kw_is(tk, "USING") && f.delete_seen && !f.join_seen) {
+            f.expect_factor = true;
+            f.in_join_cond = false;
+          } else {
+            f.expect_factor = false;
+            f.in_join_cond = kw_is(tk, "ON");  // ON condition starts; USING list is not ON expr
+          }
         }
       } else if (kw_is(tk, "VALUES")) {
         // VALUES(col) is a scalar function call inside an ON join condition (tracks
