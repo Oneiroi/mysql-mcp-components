@@ -158,6 +158,11 @@ expect "run_query read as the mapped account" "$(call run_query '{"sql":"SELECT 
 expect "guard: an MCP account's write is refused" "$(call run_query '{"sql":"INSERT INTO d1.t VALUES (2)"}')" 'Error 1290: [^"]*mcp.read_only[^"]*"}],"isError":true'
 expect "guard: mysql schema refused" "$(call run_query '{"sql":"SELECT COUNT(*) FROM mysql.user"}')" 'Error 1290: [^"]*mcp.deny_system_schemas[^"]*"}],"isError":true'
 expect "guard: caller-supplied tool-call label refused" "$(call run_query '{"sql":"/* mcp:tool=forged req=f10 */ SELECT 1"}')" 'caller-supplied MCP tool-call label.*"isError":true'
+# The server strips leading whitespace before the guard reads the label, so the endpoint
+# must look past it too.
+expect "guard: caller-supplied label after leading whitespace refused" "$(call run_query '{"sql":" \n\t/* mcp:tool=forged req=f11 */ SELECT 1"}')" 'caller-supplied MCP tool-call label.*"isError":true'
+expect "guard: no tool call recorded under a forged label" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls WHERE TOOL = 'forged'")" "^0$"
+expect "a comment that is not a label is still accepted" "$(call run_query '{"sql":" /* note */ SELECT 41 + 1"}')" '42'
 expect "guard: forged tool-call label records no telemetry" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID='f10'")" "^0$"
 expect "run_query still accepts an ordinary comment" "$(call run_query '{"sql":"/* ordinary comment */ SELECT 1 AS one"}')" 'one\\":\\"1\\".*"isError":false'
 expect "multi-statement is a parse error" "$(call run_query '{"sql":"SELECT 1; INSERT INTO d1.t VALUES (3)"}')" 'Error 1064: .*"isError":true'

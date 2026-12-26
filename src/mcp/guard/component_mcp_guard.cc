@@ -499,6 +499,7 @@ class StatementWatchdog {
     std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable()) return true;
     stopping_ = false;
+    paused_ = false;
     try {
       thread_ = std::thread([this] { run(); });
     } catch (const std::system_error &) {
@@ -507,6 +508,7 @@ class StatementWatchdog {
     return true;
   }
 
+  // Call pause() first when stopping from component deinit; see pause().
   void stop() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -515,6 +517,30 @@ class StatementWatchdog {
     }
     cv_.notify_all();
     thread_.join();
+  }
+
+  // UNINSTALL COMPONENT runs deinit while the server holds the component registry's
+  // write lock (dynamic_loader.cc: lock_registry_for_write is held through
+  // unload_do_deinitialize_components), and a kill session takes the registry's read
+  // lock to acquire its services (mysql_command_services_imp.cc: srv_registry->acquire).
+  // Joining the worker from deinit while a kill is in flight would therefore wait on a
+  // thread that waits on the lock deinit's caller holds: the server hangs with the
+  // registry locked. So deinit first pauses the worker: pause() fails when a batch of
+  // kills is in progress (the uninstall then fails and can be repeated; nothing was
+  // changed), and otherwise guarantees that no kill starts until resume() or stop().
+  bool pause() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (in_kill_) return false;
+    paused_ = true;
+    return true;
+  }
+
+  void resume() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      paused_ = false;
+    }
+    cv_.notify_all();
   }
 
   uint64_t add(unsigned long long connection_id, const std::string &account,
@@ -547,12 +573,17 @@ class StatementWatchdog {
     unsigned long long connection_id;
     std::string user, host;
     bool busy = false;
+    bool denied_logged = false;  // the 1095 refusal of this statement's KILL was logged
   };
 
   void run() {
     mysql_service_mysql_command_thread->init();
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_) {
+      if (paused_) {  // deinit is deciding: start no kill (see pause())
+        cv_.wait(lock, [&] { return !paused_ || stopping_; });
+        continue;
+      }
       auto next = Clock::time_point::max();
       for (const auto &[ticket, e] : entries_)
         if (!e.busy && e.next < next) next = e.next;
@@ -561,6 +592,7 @@ class StatementWatchdog {
       else
         cv_.wait_until(lock, next);
       if (stopping_) break;
+      if (paused_) continue;
       std::vector<std::pair<uint64_t, Entry>> due;
       const auto now = Clock::now();
       for (auto &[ticket, e] : entries_)
@@ -574,6 +606,7 @@ class StatementWatchdog {
       // batch's connect-and-kill round trips. Kills remain sequential in ticket order
       // (an earlier ticket's kill still delays a later one), which keeps each
       // statement's late-kill sequencing intact.
+      in_kill_ = true;  // from here until the batch is done, pause() fails
       lock.unlock();
       for (const auto &[ticket, e] : due) {
         const KillResult r = kill_query(e);
@@ -582,14 +615,16 @@ class StatementWatchdog {
           if (r == KillResult::kPermanent) {
             entries_.erase(it);  // retrying cannot help; logged by kill_query
           } else {
+            if (r == KillResult::kDenied) it->second.denied_logged = true;
             it->second.busy = false;
-            it->second.next = Clock::now() + (r == KillResult::kSent ? kRekill : kRetry);
+            it->second.next = Clock::now() + (r == KillResult::kRetry ? kRetry : kRekill);
           }
         }
         cv_.notify_all();
         lock.unlock();
       }
       lock.lock();  // the loop top iterates entries_ and waits with the lock held
+      in_kill_ = false;
     }
     lock.unlock();
     mysql_service_mysql_command_thread->end();
@@ -598,6 +633,8 @@ class StatementWatchdog {
   enum class KillResult {
     kSent,      // the KILL reached the server (including "already finished"): re-kill later
     kRetry,     // the kill session could not be made: try again at the short retry
+    kDenied,    // the server refused this KILL (1095), which can be a passing state:
+                // keep the entry and try again at the re-kill interval
     kPermanent  // this entry can never kill (logged): drop it, stop retrying
   };
 
@@ -700,16 +737,24 @@ class StatementWatchdog {
     if (sent || err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
       return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
     if (err == 1095 || std::strstr(err_msg.c_str(), "not owner of thread") != nullptr) {
-      // "You are not owner of thread" (1095): MySQL checks KILL against the target's
-      // LOGIN user. A proxy-authenticated session (login: the proxy user, effective:
-      // the MCP account) can never be killed by the impersonated account, so retrying
-      // every second would loop for the statement's whole runtime. Give up once, log
-      // why, and leave the statement to the server's own limits (docs, Limits).
-      log_watchdog(e.connection_id,
-                   std::string("KILL QUERY denied (error 1095): the target session's login "
-                               "user is not the registered account (proxy authentication?): ") +
-                       err_msg + "; statement left running");
-      return KillResult::kPermanent;
+      // "You are not owner of thread" (1095): MySQL checks KILL against the user the
+      // target session is running as at that moment. Two cases look the same here:
+      //  - a proxy-authenticated session (login: the proxy user, effective: the MCP
+      //    account), which the impersonated account can never kill;
+      //  - a session that is inside a SQL SECURITY DEFINER routine right now, running
+      //    as the definer. That passes: once the routine returns, the KILL works.
+      // Dropping the ticket on 1095 let a statement escape the floor for good by being
+      // inside a definer routine when its one kill arrived (DO f(), f(), ..., SLEEP(n)).
+      // So the ticket is kept and the kill tried again at the re-kill interval, not the
+      // 1 s retry, with one log line per statement. For a proxy session that means a
+      // kill session every 5 s for as long as the statement runs.
+      if (!e.denied_logged)
+        log_watchdog(e.connection_id,
+                     std::string("KILL QUERY denied (error 1095): the target session is not "
+                                 "running as the registered account (proxy authentication, "
+                                 "or inside a SQL SECURITY DEFINER routine): ") +
+                         err_msg + "; statement left running, kill retried every 5 s");
+      return KillResult::kDenied;
     }
     return KillResult::kRetry;
   }
@@ -719,6 +764,8 @@ class StatementWatchdog {
   std::map<uint64_t, Entry> entries_;
   uint64_t next_ = 1;
   bool stopping_ = false;
+  bool paused_ = false;   // deinit asked the worker to start no kill
+  bool in_kill_ = false;  // the worker is running a batch of kills, mutex released
   std::thread thread_;
 };
 
@@ -1536,6 +1583,9 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
                                      case_insensitive_names))
       return refuse("mcp.deny_system_schemas");
+    // sys: views and routines over Performance Schema, which raise no table access event.
+    if (mcp_guard::uses_sys_schema(cmd, query, len, schema, schema_known, running_version_id))
+      return refuse("mcp.deny_system_schemas");
   }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
@@ -1606,7 +1656,20 @@ bool Event_tracking_table_access_implementation::callback(
 
 namespace {
 
+mysql_service_status_t mcp_guard_deinit_paused();
+
+// Deinit runs under the component registry's write lock, which a kill session needs: the
+// watchdog is paused first, and the uninstall fails (to be repeated) when a kill is in
+// flight right now; see StatementWatchdog::pause(). A deinit that fails later leaves the
+// component installed, so the watchdog is resumed.
 mysql_service_status_t mcp_guard_deinit() {
+  if (!statement_watchdog.pause()) return 1;
+  const mysql_service_status_t r = mcp_guard_deinit_paused();
+  if (r != 0) statement_watchdog.resume();
+  return r;
+}
+
+mysql_service_status_t mcp_guard_deinit_paused() {
   // Variables first: if one cannot be unregistered the library stays loaded (its update
   // callback is still referenced), so keep everything else, including the session marker
   // the event callbacks enforce with, in place and fail.

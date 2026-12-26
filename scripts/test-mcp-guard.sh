@@ -130,6 +130,10 @@ expect "mcp: information_schema" "$(mcp "SELECT TABLE_NAME FROM information_sche
 expect "mcp: performance_schema.global_status" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
 expect "mcp: session SET" "$(mcp "SET SESSION sql_mode = ''; SELECT 1")" "^1$"
 expect "mcp: CALL mysql_mcp tool pack" "$(mcp "CALL mysql_mcp.list_tables('d1')")" "^t	"
+# The pack is created under utf8mb4 (mysql_mcp.sql sets it), so an argument with non-ASCII
+# text is not refused as text a routine of another charset prepared.
+expect "mcp: tool pack call with a non-ASCII argument" "$(mcpu "CALL mysql_mcp.list_tables('$(printf '\346\225\260\346\215\256')'); SELECT 'done'")" "^done$"
+expect "tool pack routines are created under utf8mb4" "$(sql "SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'mysql_mcp' AND character_set_client <> 'utf8mb4'")" "^0$"
 expect "mcp: EXPLAIN" "$(mcp "EXPLAIN SELECT * FROM d1.t")" "SIMPLE|Table scan"
 expect "mcp: session counted while connected" "$(mcp "SHOW GLOBAL STATUS LIKE 'mcp.sessions_connected'")" "	1$"
 
@@ -438,6 +442,18 @@ sql "SET GLOBAL mcp.deny_system_schemas = OFF" >/dev/null
 expect "mcp: mysql schema with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) > 0 FROM mysql.user")" "^1$"
 expect "mcp: statement history with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.events_statements_current")" "^1$"
 sql "SET GLOBAL mcp.deny_system_schemas = ON" >/dev/null
+# sys is denied as a schema, also for its views over Performance Schema tables. The account
+# holds SELECT on performance_schema.* here and gets sys for these checks, so a refusal can
+# only come from the guard.
+sql "GRANT SELECT, EXECUTE ON sys.* TO mcp@'%'" >/dev/null
+denied "mcp: sys.processlist (a view over performance_schema.threads)" "$(mcp "SELECT COUNT(*) FROM sys.processlist")" "mcp.deny_system_schemas"
+denied "mcp: sys.session_ssl_status (a view over performance_schema.status_by_thread)" "$(mcp "SELECT COUNT(*) FROM sys.session_ssl_status")" "mcp.deny_system_schemas"
+denied "mcp: sys view through a derived table" "$(mcp "SELECT COUNT(*) FROM (SELECT * FROM sys.x\$processlist) d")" "mcp.deny_system_schemas"
+denied "mcp: a sys function (sys.ps_thread_stack)" "$(mcp "SELECT sys.ps_thread_stack(1, FALSE)")" "mcp.deny_system_schemas"
+denied "mcp: any statement while sys is the current schema" "$(mcp "USE sys; SELECT 1")" "mcp.deny_system_schemas"
+denied "mcp: unqualified sys view while sys is the current schema" "$(mcp "USE sys; SELECT COUNT(*) FROM processlist")" "mcp.deny_system_schemas"
+expect "mcp: USE leaves sys again" "$(mcp "USE sys; USE d1; SELECT 1")" "^1$"
+sql "REVOKE SELECT, EXECUTE ON sys.* FROM mcp@'%'" >/dev/null
 sql "REVOKE SELECT ON performance_schema.* FROM mcp@'%'" >/dev/null
 
 # --- views, stored functions, multi-statement packets (RFC 0001 §5.2 item 7, Q3) --------------
@@ -806,6 +822,18 @@ if [ "$took" -ge 2 ] && [ "$took" -le 6 ]; then ok "proxy-authenticated session:
 expect "proxy-authenticated session: 1095 logged exactly once, no retry loop" "$wlog_after" "^$((wlog_before + 1))$"
 expect "the watchdog log line names error 1095 and the reason" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: watchdog' | tail -1)" "1095"
 sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_users = OFF; DROP USER sproxy@'%'; DROP USER mcpacc@'%'" >/dev/null
+# --- a KILL denied because the statement is inside a DEFINER routine is retried ----------------
+# While a session runs a SQL SECURITY DEFINER routine it runs as the definer, and the
+# server refuses the MCP account's KILL with the same error 1095. That passes when the
+# routine returns, so the watchdog keeps the ticket and tries again every 5 s. Dropping it
+# let a statement escape the floor: here the first kill (1 s) lands inside f_nap, and
+# without a retry SLEEP(30) would run to its end.
+sqllocal "CREATE FUNCTION d1.f_nap() RETURNS INT NO SQL SQL SECURITY DEFINER RETURN SLEEP(0.5); GRANT EXECUTE ON FUNCTION d1.f_nap TO mcp@'%'" >/dev/null
+start=$(date +%s)
+mcp "DO d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), SLEEP(30)" >/dev/null
+took=$(($(date +%s) - start))
+if [ "$took" -le 15 ]; then ok "a statement inside a DEFINER routine at its first kill is still stopped (${took}s)"; else bad "a statement inside a DEFINER routine at its first kill is still stopped" "took ${took}s"; fi
+sqllocal "DROP FUNCTION d1.f_nap" >/dev/null
 # --- kill-identity mismatch negative test (first-round item 7; test-only hook) ----------------
 # Guard test builds define MCP_GUARD_TEST_HOOKS=1 and register global bool
 # mcp.test_kill_identity_mismatch (default OFF; published release builds omit both).

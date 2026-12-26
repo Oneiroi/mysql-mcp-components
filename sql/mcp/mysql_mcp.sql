@@ -35,6 +35,13 @@
 --
 -- Tested: MySQL 8.0, 8.4, 9.7, 26.10; MariaDB 11.4, 12.3 (see README.md).
 
+-- A routine runs under the client character set it was created with. Create them under
+-- utf8mb4 whatever the installing client uses (the mysql client picks latin1 in a C
+-- locale): component_mcp_guard reads statement text as utf8, and refuses a routine's
+-- statements that carry non-ASCII text (a database or table name passed as an
+-- argument) when the routine was created under another character set.
+SET NAMES utf8mb4;
+
 CREATE DATABASE IF NOT EXISTS mysql_mcp DEFAULT CHARACTER SET utf8mb4;
 
 DROP FUNCTION IF EXISTS mysql_mcp.version;

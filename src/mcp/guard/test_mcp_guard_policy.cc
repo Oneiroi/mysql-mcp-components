@@ -1723,6 +1723,52 @@ int main() {
     }
   }
 
+  // Third review: hides_table_reads reads every quoting mode. Under ANSI_QUOTES the
+  // subquery below is code; in both non-ANSI readings it sits inside a string.
+  expect_hidden("set_option",
+                "SET @a = '\\'', @\"\\\" = 1, @v = (SELECT COUNT(*) FROM d2.t), @\"x\" = 1, @b = 'y'",
+                true);
+  expect_hidden("do", "DO '\\'', \"\\\", (SELECT 1 FROM d2.t), \"x\", 'y'", true);
+  expect_hidden("set_option", "SET @a = \"(SELECT 1)\"", false);
+  expect_hidden("set_option", "SET @a = '(SELECT 1)'", false);
+
+  {
+    // sys under mcp.deny_system_schemas: any sys-qualified name, and any statement while
+    // sys is (or may be) the current schema except the USE that leaves it.
+    const auto expect_sys = [](const char *cmd, const char *sql, const char *schema, bool known,
+                               bool want) {
+      if (uses_sys_schema(cmd, sql, std::strlen(sql), schema, known) != want) {
+        std::printf("FAIL sys %-10s %-55s schema %s want %s\n", cmd, sql, schema,
+                    want ? "deny" : "allow");
+        ++failures;
+      }
+    };
+    expect_sys("select", "SELECT * FROM sys.processlist", "d1", true, true);
+    expect_sys("select", "SELECT * FROM `sys`.`session`", "d1", true, true);
+    expect_sys("select", "SELECT * FROM \"sys\".\"session\"", "d1", true, true);
+    expect_sys("select", "SELECT * FROM SYS . x$processlist", "d1", true, true);
+    expect_sys("select", "SELECT * FROM (SELECT * FROM sys.x$processlist) d", "d1", true, true);
+    expect_sys("select", "SELECT sys.ps_thread_stack(1, TRUE)", "d1", true, true);
+    expect_sys("call", "CALL sys.ps_setup_show_enabled(1, 1)", "d1", true, true);
+    expect_sys("select", "SELECT sys.* FROM d1.t AS sys", "d1", true, true);
+    expect_sys("select", "SELECT * FROM sys 1.e.processlist", "d1", true, true);
+    expect_sys("select", "SELECT * FROM processlist", "sys", true, true);
+    expect_sys("select", "SELECT 1", "sys", true, true);
+    expect_sys("select", "SELECT 1", "SYS", true, true);
+    expect_sys("select", "SELECT 1", "", false, true);
+    expect_sys("change_db", "USE d1", "sys", true, false);
+    expect_sys("select", "SELECT DATABASE()", "sys", true, false);
+    expect_sys("select", "select database()", "sys", true, false);
+    expect_sys("select", "SELECT DATABASE(), 1", "sys", true, true);
+    expect_sys("select", "SELECT DATABASE() FROM processlist", "sys", true, true);
+    expect_sys("change_db", "USE d1", "", false, false);
+    expect_sys("select", "SELECT 1", "d1", true, false);
+    expect_sys("select", "SELECT 'sys.processlist', sys FROM d1.t", "d1", true, false);
+    expect_sys("select", "SELECT * FROM d1.sys", "d1", true, false);
+    expect_sys("select", "SELECT * FROM d1.sys_log, d1.t WHERE system = 1", "d1", true, false);
+    expect_sys("select", "SELECT @@sys.x, @sys.y", "d1", true, false);
+  }
+
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

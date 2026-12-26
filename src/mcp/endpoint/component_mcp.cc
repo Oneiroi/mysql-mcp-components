@@ -1723,9 +1723,17 @@ void call_tool(const rapidjson::Value &params, Json &out, const std::string &acc
       tool_result(out, "run_query needs a string argument sql", true);
       return;
     }
+    // The server strips leading whitespace from a statement before audit consumers see
+    // it (sql_parse.cc alloc_query: my_isspace, i.e. space and \t \n \v \f \r), and the
+    // guard reads a label at byte 0 of THAT text. So the label is looked for after the
+    // same whitespace here: " /* mcp:tool=forged req=x */ SELECT 1" would otherwise be
+    // recorded in mcp_tool_calls under the forged tool and request.
     static constexpr std::string_view kCallLabel = "/* mcp:tool=";
-    if (query->size() >= kCallLabel.size() &&
-        std::string_view(*query).substr(0, kCallLabel.size()) == kCallLabel) {
+    std::string_view label_at(*query);
+    while (!label_at.empty() &&
+           (label_at.front() == ' ' || (label_at.front() >= '\t' && label_at.front() <= '\r')))
+      label_at.remove_prefix(1);
+    if (label_at.substr(0, kCallLabel.size()) == kCallLabel) {
       tool_result(out, "run_query does not accept a caller-supplied MCP tool-call label", true);
       return;
     }

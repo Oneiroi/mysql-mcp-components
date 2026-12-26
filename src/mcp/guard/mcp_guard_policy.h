@@ -472,8 +472,12 @@ inline bool hides_table_reads(std::string_view cmd, const char *query, size_t le
   if (cmd == "check" || cmd == "checksum") return true;
   if (cmd != "set_option" && cmd != "do" && cmd != "call" && cmd.substr(0, 5) != "show_")
     return false;
+  // Every quoting mode, as the other scans: with only the two non-ANSI readings, a
+  // backslash-escaped quote next to an ANSI-quoted identifier put the subquery inside
+  // a string in both (SET @a = '\\'', @"\\" = 1, @v = (SELECT ...), @"x" = 1, @b = 'y').
   for (bool escapes : {true, false})
-    if (has_subquery(tokenize(query, len, escapes, false, server_version))) return true;
+    for (bool ansi : {false, true})
+      if (has_subquery(tokenize(query, len, escapes, ansi, server_version))) return true;
   return false;
 }
 
@@ -1499,6 +1503,42 @@ inline bool reads_pfs_history(const char *query, size_t len, std::string_view cu
       if (pfs_history_tokens(tokenize(query, len, escapes, ansi, server_version), current_schema,
                              schema_known, case_insensitive_cte))
         return true;
+  return false;
+}
+
+// The sys schema under mcp.deny_system_schemas. sys is views, functions and procedures
+// over Performance Schema tables (sys.processlist and sys.session show other sessions'
+// statement text; sys.ps_thread_stack() returns it). A view raises no table access event
+// of its own and its Performance Schema base tables raise none either, so the "no table
+// access in sys" rule of table_violation never sees them: checked live, an account with
+// SELECT on sys.* and performance_schema.* read sys.processlist. So sys is refused in the
+// statement text, and without recognising positions:
+//   - any name qualified with sys ("sys" "." name), whatever it names (a view, a
+//     routine; also a column of a table aliased sys, which is over-blocking that fails
+//     closed), in every quoting mode;
+//   - every statement while sys is the current schema or the current schema cannot be
+//     read, except the USE that leaves it (sql_command change_db): an unqualified name
+//     can only reach sys through the current schema. SELECT DATABASE(), spelled exactly
+//     so, is let through as well: the mysql client of 8.4 sends it before every USE,
+//     and could not leave sys otherwise.
+inline bool sys_schema_tokens(const std::vector<Token> &t) {
+  for (size_t i = 0; i + 2 < t.size(); ++i)
+    if (identifier_is(t[i], "sys") && t[i + 1].kind == Token::kPunct && t[i + 1].text == "." &&
+        (t[i + 2].kind == Token::kWord || t[i + 2].kind == Token::kQuotedIdent ||
+         (t[i + 2].kind == Token::kPunct && t[i + 2].text == "*")))
+      return true;
+  return false;
+}
+
+inline bool uses_sys_schema(std::string_view cmd, const char *query, size_t len,
+                            std::string_view current_schema, bool schema_known,
+                            unsigned long server_version = 0) {
+  if ((!schema_known || ieq(current_schema, "sys")) && cmd != "change_db" &&
+      !ieq(std::string_view(query, len), "SELECT DATABASE()"))
+    return true;
+  for (bool escapes : {true, false})
+    for (bool ansi : {false, true})
+      if (sys_schema_tokens(tokenize(query, len, escapes, ansi, server_version))) return true;
   return false;
 }
 
