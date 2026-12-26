@@ -28,7 +28,7 @@ expect() {
 
 # as CONTAINER USER PASS SQL
 # PORT: the server's port (default 3306).
-as() { docker exec -i "$1" mysql -h127.0.0.1 -P"${PORT:-3306}" -u"$2" -p"$3" -N --batch -e "$4" 2>&1 | grep -v "Using a password"; }
+as() { docker exec -i "$1" mysql --default-character-set=utf8mb4 -h127.0.0.1 -P"${PORT:-3306}" -u"$2" -p"$3" -N --batch -e "$4" 2>&1 | grep -v "Using a password"; }
 health() { docker exec "$1" /usr/local/bin/mysql-mcp-healthcheck >/dev/null 2>&1; echo "rc=$?"; }
 READY_TIMEOUT=${READY_TIMEOUT:-240}
 case $READY_TIMEOUT in '' | *[!0-9]* | 0*) echo "READY_TIMEOUT must be a positive number of seconds" >&2; exit 1 ;; esac

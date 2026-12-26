@@ -87,7 +87,7 @@ SQL
 [ "$FAILED" = 0 ] || { tail -30 "$OUT/mysqld.err"; exit 1; }
 # Preflight: the guard must be active (it is inert if event tracking reaches no component, e.g.
 # without component_reference_cache), or the run would measure an unguarded server.
-pre=$(docker exec -i "$C" /m/bin/mysql -umcp -h127.0.0.1 -N -e 'DELETE FROM d1.t' 2>&1)
+pre=$(docker exec -i "$C" /m/bin/mysql --default-character-set=utf8mb4 -umcp -h127.0.0.1 -N -e 'DELETE FROM d1.t' 2>&1)
 printf '%s\n' "$pre" | grep -q "ERROR 1290" || { fail "guard inactive: an MCP DELETE was not refused ($pre)"; exit 1; }
 
 cp "$REPO/scripts/mcp-fuzz/fuzz.py" "$WORK/fuzz.py"

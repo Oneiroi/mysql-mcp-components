@@ -205,6 +205,9 @@ bool opt_log_denials = true;
 // Test-only fault injection for the kill-identity mismatch branch (CMake option
 // MCP_GUARD_TEST_HOOKS, default OFF — absent from published release builds).
 bool opt_test_kill_mismatch = false;
+// Test-only: drop the statement end events of MCP sessions, as when the server raises
+// none for an accepted start (another audit consumer refused the same start event).
+bool opt_test_drop_statement_end = false;
 #endif
 unsigned long opt_max_execution_time_ms = 0;  // 0: no floor
 unsigned long opt_tool_calls_history_size = 1000;  // rows of performance_schema.mcp_tool_calls
@@ -259,6 +262,7 @@ const BoolVar kBoolVars[kBoolVarCount] = {
 bool bool_registered[kBoolVarCount] = {};
 #ifdef MCP_GUARD_TEST_HOOKS
 bool test_mismatch_registered = false;
+bool test_drop_end_registered = false;
 #endif
 bool allowed_registered = false;
 bool time_registered = false;
@@ -305,6 +309,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_mismatch_registered = false;
+  }
+  if (test_drop_end_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_drop_statement_end"))
+      failed = true;
+    else
+      test_drop_end_registered = false;
   }
 #endif
   return failed;
@@ -415,6 +426,12 @@ bool register_sysvars() {
             nullptr, &test_arg, &opt_test_kill_mismatch))
       return true;
     test_mismatch_registered = true;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_drop_statement_end", PLUGIN_VAR_BOOL | PLUGIN_VAR_RQCMDARG,
+            "Test only: ignore the statement end events of MCP sessions", nullptr, nullptr,
+            &test_arg, &opt_test_drop_statement_end))
+      return true;
+    test_drop_end_registered = true;
   }
 #endif
   // A persisted or command-line value is stored without the update callback: parse it.
@@ -632,6 +649,15 @@ class StatementWatchdog {
     // statement unless the kill session's effective account is exactly the registered
     // one, so the KILL only takes effect on an exact match.
     const std::string account = e.user + "@" + e.host;
+    // A refused or pointless KILL is recognised below by error number, and on 8.4 (where
+    // the command service does not report a statement's error number, see below) by the
+    // message text, which the server writes in the session's lc_messages. Pin the kill
+    // session to en_US so that text is the English one whatever the global lc_messages
+    // is. Best effort: if the SET fails the number is still matched, and an unrecognised
+    // error is retried as before. It runs before the identity gate is armed, as an
+    // ordinary session SET of this internal session.
+    static constexpr std::string_view kEnglish = "SET SESSION lc_messages = 'en_US'";
+    mysql_service_mysql_command_query->query(h, kEnglish.data(), kEnglish.size());
     tls_kill_account = &account;
 #ifdef MCP_GUARD_TEST_HOOKS
     std::string test_wrong_account;
@@ -653,10 +679,13 @@ class StatementWatchdog {
       mysql_service_mysql_command_error_info->sql_errno(h, &err);
       // On a "local" protocol connection the command backend reports a statement's
       // error through its own context (sql_error), not through the client library's
-      // mysql_errno, which stays 0 (checked against the 8.4.11 source:
-      // csi_advanced_command routes errors to the consumer's Dom_ctx). Match the
-      // message as well as the number. Use the returned pointer (sql_error copies
-      // into the caller's buffer on 8.4-26.10 and sets msg_ptr to it).
+      // mysql_errno, which stays 0 on 8.4 (checked against the 8.4.11 source:
+      // csi_advanced_command routes errors to the consumer's Dom_ctx; 9.7.2 and 26.10.0
+      // read the number from that context, so there sql_errno is right). Match the
+      // message as well as the number: the kill session's lc_messages was set to en_US
+      // above, so the text matched below is not a localized one. Use the returned
+      // pointer (sql_error copies into the caller's buffer on 8.4-26.10 and sets
+      // msg_ptr to it).
       mysql_service_mysql_command_error_info->sql_error(h, &msg_ptr);
     }
     const std::string err_msg = msg_ptr != nullptr ? msg_ptr : "";
@@ -709,10 +738,22 @@ struct SessionState {
   bool in_call_statement = false;   // a labeled top-level statement is running
   uint64_t watch_ticket = 0;        // statement watchdog registration, or 0
   // Top-level statement starts without a matching end: 1 for the outermost running
-  // statement (the one that owns watch_ticket), higher for the prepared statement a
-  // SQL-level EXECUTE runs inside itself. Statements of a stored program raise nested
-  // events, not these, so they do not count here.
+  // statement (the one that owns watch_ticket), higher for the prepared statement an
+  // EXECUTE runs inside itself. Statements of a stored program raise nested
+  // events, not these, so they do not count here. The count is not trusted to pair up:
+  // the query callback heals it at each top-level start.
   unsigned nesting = 0;
+  // An EXECUTE (a statement of its own, or one inside a stored program) was admitted and
+  // the prepared statement it runs has not started yet. Only then can a top-level start
+  // arrive inside an open statement.
+  bool execute_pending = false;
+  // The session has had a character_set_client other than utf8 (or one that could not be
+  // read) since its prepared statements were last discarded: prepared text is then
+  // refused non-ASCII bytes (mcp_guard::prepared_text_scan_unsafe).
+  bool had_non_utf8_charset = false;
+  // The session has had a client charset that is neither utf8 nor measured (swe7): then
+  // all prepared-statement text is refused, pure ASCII included. Same lifetime.
+  bool had_unmeasured_charset = false;
   std::chrono::steady_clock::time_point statement_start;
 };
 
@@ -1045,6 +1086,19 @@ bool session_client_charset(MYSQL_THD thd, std::string *charset) {
   return true;
 }
 
+// True when the statement on thd runs under a binary-protocol COM_STMT_EXECUTE, i.e. its
+// text is that of a prepared statement. The "command" THD attribute is the name of the
+// client command being served (get_server_command_string: "Execute" for
+// COM_STMT_EXECUTE; static storage, as query_charset above). Fail closed: an attribute
+// that cannot be read counts as a prepared execution.
+bool runs_under_stmt_execute(MYSQL_THD thd) {
+  mysql_cstring_with_length value{nullptr, 0};
+  if (thd == nullptr || mysql_service_mysql_thd_attributes->get(thd, "command", &value) ||
+      value.str == nullptr)
+    return true;
+  return std::string_view(value.str, value.length) == "Execute";
+}
+
 // Emits a refusal as an audit message (MYSQL_AUDIT_MESSAGE_INTERNAL, component
 // "mcp_guard", producer "component_mcp_guard"), for audit log consumers.
 void audit_denial(const char *option, unsigned long long connection_id, const SessionState *state,
@@ -1242,7 +1296,15 @@ bool Event_tracking_connection_implementation::callback(
           state->applied_time_limit = kTimeLimitNotApplied;
           state->call_seq = 0;  // a new account starts new tool calls
           state->call_req.clear();
-          state->nesting = 0;  // change-user happens between statements
+          // Change-user happens between statements, and discards the session's prepared
+          // statements (THD::cleanup_connection), so the charset history starts again
+          // with the charset the next statement is seen under.
+          statement_watchdog.remove(state->watch_ticket);
+          state->watch_ticket = 0;
+          state->nesting = 0;
+          state->execute_pending = false;
+          state->had_non_utf8_charset = false;
+          state->had_unmeasured_charset = false;
         }
         if (state != nullptr) state->account = session_account(thd);
         apply_time_limit(thd, state);
@@ -1328,14 +1390,18 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
                 "statement refused: session state unavailable");
   if (state == nullptr) return false;
   if (data->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
-    // Only the outermost statement's end removes the watchdog ticket: a SQL-level
-    // EXECUTE raises a top-level start and end for itself and a second top-level pair
-    // for the prepared statement it runs; the inner pair must not unregister the
-    // outer's deadline while the outer statement is still running.
+#ifdef MCP_GUARD_TEST_HOOKS
+    if (opt_test_drop_statement_end) return false;  // as if the server had raised none
+#endif
+    // Only the outermost statement's end removes the watchdog ticket: an EXECUTE raises
+    // a top-level start and end for itself (nested ones inside a stored program) and a
+    // top-level pair for the prepared statement it runs; the inner pair must not
+    // unregister the outer's deadline while the outer statement is still running.
     if (state->nesting > 0) --state->nesting;
     if (state->nesting == 0) {
       statement_watchdog.remove(state->watch_ticket);
       state->watch_ticket = 0;
+      state->execute_pending = false;
     }
     track_statement_end(state, data->status);  // performance_schema.mcp_tool_calls
     return false;
@@ -1343,9 +1409,69 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   const char *cmd = data->sql_command ? data->sql_command : "";
   const char *query = data->query.str ? data->query.str : "";
   const size_t len = data->query.str ? data->query.length : 0;
-  if (data->event_subclass == EVENT_TRACKING_QUERY_START) {
+  const bool top_level_event = data->event_subclass == EVENT_TRACKING_QUERY_START;
+  // The session's character_set_client, read at every statement start (nested ones too:
+  // a stored program runs, and prepares, under the charset it was created with) whatever
+  // the policy options are, so that had_non_utf8_charset is a history of the session. A
+  // charset changes only through a statement, whose own start event still shows the old
+  // one, or through COM_CHANGE_USER / COM_RESET_CONNECTION, which discard the session's
+  // prepared statements; so the charset a top-level PREPARE (SQL or COM_STMT_PREPARE) was
+  // lexed under is seen at a neighbouring statement even though the PREPARE event itself
+  // does not show it (event_hides_client_charset) or does not exist. Not covered:
+  //  - a statement prepared by a stored program that runs nothing else under its
+  //    charset (the program is a PREPARE alone, or ends with SET NAMES and PREPARE). An
+  //    MCP session can only reach such a program with mcp.read_only off, where a stored
+  //    function already reads past the schema rules (docs, Limits);
+  //  - a session that was connected, and prepared statements, before INSTALL COMPONENT
+  //    (its history is unknown; nothing guarded it then).
+  std::string client_charset;
+  const bool charset_known = session_client_charset(thd, &client_charset);
+  if (!charset_known ||
+      (!mcp_guard::charset_is_utf8(client_charset) &&
+       !mcp_guard::event_hides_client_charset(cmd, client_charset, query, len)))
+    state->had_non_utf8_charset = true;
+  if (!charset_known || mcp_guard::charset_unmeasured(client_charset))
+    state->had_unmeasured_charset = true;
+  // True when this event's text is (or, fail closed, may be) that of a prepared statement
+  // being executed. The server shows the guard such text in three ways, none of them at
+  // PREPARE (checked against 8.4.11, 9.7.2 and 26.10.0, sql_prepare.cc and sql_parse.cc):
+  //  - SQL PREPARE s FROM ... : one event for the PREPARE statement itself (sql_command
+  //    prepare, its own text; the prepared text is not in it when it comes from a
+  //    user variable). The prepared statement is parsed without a query event.
+  //  - SQL EXECUTE s: an event for the EXECUTE (execute, top-level, or nested in a
+  //    stored program), then Prepared_statement::execute() makes the stored text the
+  //    session's query and calls mysql_execute_command(thd, true): a TOP-LEVEL start/end
+  //    pair inside the open EXECUTE, with the prepared statement's own sql_command and
+  //    its text (parameter values written into it).
+  //  - Binary protocol: COM_STMT_PREPARE raises no query event. COM_STMT_EXECUTE runs the
+  //    same Prepared_statement::execute(): one top-level pair with the stored text, and
+  //    nothing that marks it in the event; the session's command is then "Execute".
+  bool prepared_text = false;
+  if (top_level_event) {
     ++statements_total;
-    ++state->nesting;  // statements of a stored program raise nested events, not these
+    // The nesting count and the watchdog ticket assume every accepted start is followed
+    // by its end. It is not: no STATUS_END is raised when another audit consumer refuses
+    // the same start event after the guard accepted it, nor on the server's early
+    // returns between the two (mysql_execute_command). So the count is healed here
+    // rather than trusted. A top-level start can only arrive inside an open statement
+    // as the prepared statement of an EXECUTE that is pending (statements of a stored
+    // program raise nested events); any other one begins a new client statement, so
+    // whatever is still open has lost its end: forget it and drop its ticket, which
+    // would otherwise keep sending KILL QUERY to this connection every 5 s, with every
+    // later statement counted as nested and never registered.
+    // Left over: when the start that lost its end was an EXECUTE's own, the next
+    // statement is taken for its prepared statement once (it runs under the old
+    // deadline, so it can only be stopped early, and is checked as prepared text); the
+    // statement after that heals.
+    const bool inside_open = state->nesting > 0;
+    if (inside_open) prepared_text = true;  // fail closed, also for the left-over case
+    if (!(inside_open && state->execute_pending)) {
+      statement_watchdog.remove(state->watch_ticket);  // no-op for ticket 0
+      state->watch_ticket = 0;
+      state->nesting = 0;
+    }
+    state->execute_pending = false;
+    ++state->nesting;
     apply_time_limit(thd, state);  // picks up a changed mcp.max_execution_time_ms
     track_statement_start(state, data->connection_id, query, len);
   }
@@ -1353,7 +1479,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   // A statement refused at its start raises no STATUS_END event: end it here.
   const auto refuse = [&](const char *option) {
     const bool r = deny(option, statements_denied, data->connection_id, text, state);
-    if (data->event_subclass == EVENT_TRACKING_QUERY_START) {
+    if (top_level_event) {
       track_statement_end(state, 1);
       if (state->nesting > 0) --state->nesting;  // no STATUS_END follows a refusal
     }
@@ -1362,25 +1488,54 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   // F5: the watchdog's internal kill session runs its KILL QUERY even while admission
   // is closed; the identity gate above is unaffected and still runs first.
   if (!opt_enabled && !tls_watchdog_internal) return refuse("mcp.enabled");
-  if (opt_read_only || opt_deny_system_schemas) {
-    std::string client_charset;
-    const bool charset_known = session_client_charset(thd, &client_charset);
-    if (opt_read_only) {
-      if (!charset_known) return refuse("mcp.read_only");
-      const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id,
-                                                       client_charset);
-      if (why != nullptr) return refuse(why);
-    }
-    if (opt_deny_system_schemas) {
-      if (!charset_known ||
-          mcp_guard::charset_text_scan_unsafe(client_charset, query, len))
-        return refuse("mcp.deny_system_schemas");
-      std::string schema;
-      const bool schema_known = session_schema(thd, &schema);
-      if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
-                                       case_insensitive_names))
-        return refuse("mcp.deny_system_schemas");
-    }
+  // Every check below reads the statement text byte-wise, so each of them depends on the
+  // text being lexed by the server the way the scan reads it. The charset checks therefore
+  // come first and apply whenever ANY text check is in effect, not only under
+  // mcp.read_only or mcp.deny_system_schemas: with both off, the subquery scan of
+  // mcp.allowed_schemas (hides_table_reads) and the time floor (time_limit_violation)
+  // were open to the same latin1 0xA0 trick ("(<A0>SELECT" is a subquery on the server,
+  // "max_execution_time<A0>=0" an assignment). The refusal names the first option in
+  // effect, in the order the checks run.
+  const char *scan_option =
+      opt_read_only ? "mcp.read_only"
+      : opt_deny_system_schemas ? "mcp.deny_system_schemas"
+      : current_allowed_schemas()->restrict ? "mcp.allowed_schemas"
+      : opt_max_execution_time_ms != 0 ? "mcp.max_execution_time_ms"
+      : nullptr;
+  if (scan_option != nullptr) {
+    // Prepared text was lexed with the charset in effect at PREPARE, which need not be
+    // the current one the checks below go by (PREPARE under gbk from a user variable,
+    // SET NAMES utf8mb4, EXECUTE). Refused when it holds non-ASCII bytes and the session
+    // has had a non-utf8 charset; see mcp_guard::prepared_text_scan_unsafe.
+    if (mcp_guard::prepared_text_scan_unsafe(state->had_non_utf8_charset, query, len,
+                                             state->had_unmeasured_charset) &&
+        (prepared_text || runs_under_stmt_execute(thd)))
+      return refuse(scan_option);
+    if (!charset_known) return refuse(scan_option);
+    // MCP clients talk utf8mb4 only: a statement the client sends under any other
+    // charset is refused, but for SET NAMES utf8mb4 (mcp_guard::client_charset_refused).
+    // A client statement is a top-level one that is not prepared text; the stored text
+    // of an EXECUTE inside a stored program is top-level too but runs under the
+    // program's creation charset, like the program's other statements, and gets the
+    // measured-charset rule below with them. The watchdog's own kill session sends fixed
+    // ASCII text under whatever the server's default client charset is.
+    if (top_level_event && !prepared_text && !tls_watchdog_internal &&
+        mcp_guard::client_charset_refused(client_charset, query, len))
+      return refuse(scan_option);
+    if (mcp_guard::charset_text_scan_unsafe(client_charset, query, len))
+      return refuse(scan_option);
+  }
+  if (opt_read_only) {
+    const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id,
+                                                     client_charset);
+    if (why != nullptr) return refuse(why);
+  }
+  if (opt_deny_system_schemas) {
+    std::string schema;
+    const bool schema_known = session_schema(thd, &schema);
+    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
+                                     case_insensitive_names))
+      return refuse("mcp.deny_system_schemas");
   }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
@@ -1392,16 +1547,18 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms,
                                                     running_version_id);
   if (why != nullptr) return refuse(why);
-  if (data->event_subclass == EVENT_TRACKING_QUERY_START && state->nesting == 1 &&
-      state->watch_ticket == 0)
+  if (top_level_event && state->nesting == 1 && state->watch_ticket == 0)
     // The outermost statement's deadline governs, and only the outermost statement
-    // registers: a SQL-level EXECUTE raises a top-level START for itself and a second
-    // one for the prepared statement; registering the inner one would overwrite
-    // (orphan) the outer's ticket, which then fires at its deadline and re-kills every
-    // 5 s forever, killing whatever that session runs next. The matching STATUS_ENDs
-    // decrement nesting, and only the outermost one removes the ticket.
+    // registers: an EXECUTE is followed by a top-level START for the prepared statement;
+    // registering that one would overwrite (orphan) the outer's ticket, which then fires
+    // at its deadline and re-kills every 5 s forever, killing whatever that session runs
+    // next. The matching STATUS_ENDs decrement nesting, and only the outermost one
+    // removes the ticket (or the next top-level start, when an end never comes).
     state->watch_ticket =
         statement_watchdog.add(data->connection_id, state->account, opt_max_execution_time_ms);
+  // The admitted statement is an EXECUTE: the next top-level start inside it is the
+  // prepared statement it runs.
+  if (std::strcmp(cmd, "execute") == 0) state->execute_pending = true;
   return false;
 }
 

@@ -48,15 +48,17 @@ struct Token {
   // matching where server case sensitivity requires original unquoted case; leaves
   // keyword matching on upper-cased text untouched.
   std::string orig = {};
+  // kWord only: the word is written directly before ".identifier", where the server
+  // reads an identifier without looking it up as a keyword (sql_lex.cc MY_LEX_IDENT:
+  // c == '.' && ident_map[yyPeek()]). `where.a` is the column a of a table aliased
+  // `where`; "where .a" (with a space) is still the keyword. scan_context's kw_is()
+  // is false for such a word.
+  bool ident_only = false;
 };
 
-inline bool is_word_char(char c) {
-  return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' ||
-         c == '@' || (static_cast<unsigned char>(c) >= 0x80);
-}
-
-// The server lexer's identifier characters (sql_lex.cc ident_map): what ends a number
-// and what may follow an identifier's '.'. Unlike is_word_char, '@' is not one.
+// The server lexer's identifier characters (sql_lex.cc ident_map): what makes up a word,
+// what ends a number and what may follow an identifier's '.'. '@' is not one: it ends a
+// word and starts a variable (see tokenize).
 inline bool is_ident_char(char c) {
   return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' ||
          (static_cast<unsigned char>(c) >= 0x80);
@@ -99,6 +101,19 @@ inline bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
 //     next character as a single-character token. The tokenizer does the same, so
 //     "performance_schema 1.e.threads" is performance_schema . threads and
 //     "LOAD_FILE 1.e(" is LOAD_FILE ( here too.
+//
+// '@' ends a word and starts a variable, as on the server (MY_LEX_USER_END,
+// MY_LEX_HOSTNAME, MY_LEX_SYSTEM_VAR), and the variable is ONE kWord token that starts
+// with '@':
+//   - "@@" and the identifier characters after it: @@GLOBAL, @@MAX_EXECUTION_TIME (a
+//     following ".name" is a separator and a word, as before). "@@" alone before a
+//     quoted name.
+//   - "@" and every following letter, digit, '.', '_' or '$' (the server reads a user
+//     variable name with the host-name rule, dots included): @A, @A.B.
+//   - "@" alone before a quote or a backquote (@'a', @`a`).
+// So SET@@global.x, SET@@max_execution_time and (SELECT@a:=... are SET, the system
+// variable, and "(" SELECT: reading '@' as a word character glued them into one word
+// and hid SET GLOBAL, the time limit and the subquery.
 inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escapes = true,
                                    bool ansi_quotes = false, unsigned long server_version = 0) {
   std::vector<Token> out;
@@ -277,9 +292,31 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       out.push_back({Token::kQuotedIdent, ident});
       continue;
     }
+    if (c == '@') {
+      size_t q = i + 1;
+      if (q < n && s[q] == '@') {
+        ++q;
+        while (q < n && is_ident_char(s[q])) ++q;
+        push_word(i, q);
+        i = q;
+        ident_end = i;  // @@global.name: the '.' is a separator
+        force_ident = false;
+        continue;
+      }
+      if (!(q < n && (s[q] == '\'' || s[q] == '"' || s[q] == '`')))
+        while (q < n && (std::isalnum(static_cast<unsigned char>(s[q])) || s[q] == '.' ||
+                         s[q] == '_' || s[q] == '$'))
+          ++q;
+      push_word(i, q);
+      i = q;
+      continue;
+    }
     if (c == '.') {
       if (i == ident_end && i + 1 < n && is_ident_char(s[i + 1])) {
-        out.push_back({Token::kPunct, "."});  // identifier separator: an identifier follows
+        // Identifier separator: an identifier follows, and the word before it (the last
+        // token: nothing was read since ident_end) is an identifier too, not a keyword.
+        if (!out.empty() && out.back().kind == Token::kWord) out.back().ident_only = true;
+        out.push_back({Token::kPunct, "."});
         ++i;
         force_ident = true;
         continue;
@@ -327,9 +364,9 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
         }
       }
     }
-    if (is_word_char(c)) {
+    if (is_ident_char(c)) {
       const size_t from = i;
-      while (i < n && is_word_char(s[i])) ++i;
+      while (i < n && is_ident_char(s[i])) ++i;
       push_word(from, i);
       ident_end = i;
       force_ident = false;
@@ -472,20 +509,135 @@ inline bool charset_is_utf8(std::string_view cs) {
   return ieq(cs, "utf8mb4") || ieq(cs, "utf8mb3") || ieq(cs, "utf8");
 }
 
-// True when a byte-wise SQL text scan cannot be trusted for this session statement: the
-// statement contains non-ASCII bytes and the client charset is anything but utf8.
-// The 0x5C-trail charsets (charset_has_backslash_trail) can lose a closing quote; the
-// single-byte charsets give high bytes a class of their own: latin1 reads 0xA0 as
-// whitespace (and as the space that makes "--" a comment), so FROM<A0>name or
-// LOAD_FILE<A0>( are two server tokens where the scan sees one word. Rather than carry
-// a ctype table per charset, every non-utf8 charset is refused non-ASCII text.
-// Pure-ASCII statements lex identically in every client charset the server accepts.
-// An empty charset means the caller named none and gets no charset check; the
-// component never passes one (it refuses when the session charset cannot be read).
+// The other client charsets whose lexing of the bytes 0x00-0x7E was compared with
+// utf8mb4's and found identical, on 8.4.11 and 26.10.0: for each byte, whether it is an
+// identifier character, whitespace, the character after "--" that starts a comment, a
+// separator after a keyword, and how it reads inside a string literal. Under these a
+// statement made only of such bytes is lexed as the scan reads it.
+// Not listed, deliberately: swe7, where @ [ \ ] ^ ` { | } ~ are letters (SELECT 1 FROM t
+// ~WHERE, x makes ~WHERE an alias); and any charset this was not measured for, such as
+// one a later server adds. ucs2, utf16, utf16le and utf32 cannot be client charsets.
+// 0x7F is excluded from the safe bytes because cp1251, cp1257, cp852, cp866, keybcs2,
+// latin2, macce and macroman do not treat it as the control character that makes "--"
+// a comment, while the scan does.
+inline bool charset_ascii_measured(std::string_view cs) {
+  static constexpr std::string_view kMeasured[] = {
+      "armscii8", "ascii",  "big5",   "binary",  "cp1250", "cp1251", "cp1256",
+      "cp1257",   "cp850",  "cp852",  "cp866",   "cp932",  "dec8",   "eucjpms",
+      "euckr",    "gb18030", "gb2312", "gbk",    "geostd8", "greek", "hebrew",
+      "hp8",      "keybcs2", "koi8r",  "koi8u",  "latin1", "latin2", "latin5",
+      "latin7",   "macce",  "macroman", "sjis",  "tis620", "ujis",
+  };
+  for (std::string_view m : kMeasured)
+    if (ieq(cs, m)) return true;
+  return false;
+}
+
+// The one statement accepted under a client charset that is not measured: it lets the
+// session switch to utf8mb4. Letters, digits and spaces only, which every client charset
+// reads alike; an optional trailing ';'.
+inline bool is_charset_recovery_statement(const char *query, size_t len) {
+  std::string_view q(query, len);
+  while (!q.empty() && (q.front() == ' ' || q.front() == '\t' || q.front() == '\n' ||
+                        q.front() == '\r'))
+    q.remove_prefix(1);
+  const auto trim_back = [&q] {
+    while (!q.empty() && (q.back() == ' ' || q.back() == '\t' || q.back() == '\n' ||
+                          q.back() == '\r'))
+      q.remove_suffix(1);
+  };
+  trim_back();
+  if (!q.empty() && q.back() == ';') q.remove_suffix(1);
+  trim_back();
+  return ieq(q, "SET NAMES utf8mb4");
+}
+
+// True when a byte-wise SQL text scan cannot be trusted for this session statement.
+//   - utf8 (charset_is_utf8): never; the scan reads utf8 as the server does.
+//   - A measured charset (charset_ascii_measured): when the statement holds a byte
+//     outside 0x00-0x7E. The 0x5C-trail charsets (charset_has_backslash_trail) can lose
+//     a closing quote there, and the single-byte charsets give high bytes a class of
+//     their own: latin1 reads 0xA0 as whitespace (and as the space that makes "--" a
+//     comment), so FROM<A0>name or LOAD_FILE<A0>( are two server tokens where the scan
+//     sees one word.
+//   - Any other charset: always, except for is_charset_recovery_statement. Even plain
+//     ASCII punctuation cannot be assumed to lex as the scan reads it (swe7).
+// An empty charset means the caller named none and gets no charset check; the component
+// never passes one (it refuses when the session charset cannot be read).
 inline bool charset_text_scan_unsafe(std::string_view client_charset, const char *query,
                                      size_t len) {
   if (client_charset.empty() || charset_is_utf8(client_charset)) return false;
-  return has_non_ascii_bytes(query, len);
+  if (!charset_ascii_measured(client_charset)) return !is_charset_recovery_statement(query, len);
+  for (size_t i = 0; i < len; ++i)
+    if (static_cast<unsigned char>(query[i]) >= 0x7F) return true;
+  return false;
+}
+
+// True when a statement sent by the client must be refused for its charset alone: MCP
+// clients talk utf8mb4, and nothing else. utf8mb3 is accepted with it, because the client
+// does not always choose: the sessions a component opens through the command service
+// (component_mcp's, the guard's own kill session) are created by the server with
+// utf8mb3 (srv_session.cc thd_init_client_charset(my_charset_utf8mb3_general_ci)), and
+// the scan reads both alike. This is the rule for client statements (a
+// top-level statement that is not the stored text of a prepared statement); the
+// measured-charset rule of charset_text_scan_unsafe remains for what the client does not
+// choose the charset of: statements inside stored programs, which run under the charset
+// the program was created with (the tool pack's routines are latin1 in shipped images).
+// Two exceptions:
+//   - SET NAMES utf8mb4 (is_charset_recovery_statement), so a session can recover;
+//   - a reported charset of "binary": the server reports that, not the client's charset,
+//     for statements it rewrites before showing them to audit consumers (PREPARE, and
+//     the statements that carry passwords such as CREATE USER or GRANT). The client
+//     charset is not visible there. A client that really uses binary gets the
+//     measured-charset rule (bytes 0x00-0x7E only).
+inline bool client_charset_refused(std::string_view client_charset, const char *query,
+                                   size_t len) {
+  if (charset_is_utf8(client_charset) || ieq(client_charset, "binary")) return false;
+  return !is_charset_recovery_statement(query, len);
+}
+
+// A client charset that is neither utf8 nor measured (swe7, or an unknown one): text
+// lexed under it cannot be scanned at all, pure ASCII included.
+inline bool charset_unmeasured(std::string_view cs) {
+  return !charset_is_utf8(cs) && !charset_ascii_measured(cs);
+}
+
+// True when the text of a prepared statement being executed cannot be trusted to a
+// byte-wise scan. The server lexes a prepared statement once, with the client charset in
+// effect at PREPARE; at execution the guard is shown the stored text again (with the
+// parameter values written into it) under whatever charset is current THEN. Text prepared
+// under gbk and executed after SET NAMES utf8mb4 would pass charset_text_scan_unsafe and
+// be read with the wrong string boundaries. The charset at PREPARE is not available at
+// execution (a binary-protocol COM_STMT_PREPARE raises no event at all), so the component
+// records instead whether the session has had ANY client charset other than utf8 since
+// its prepared statements were last discarded, and then refuses prepared text holding
+// non-ASCII bytes whatever the current charset: every statement the session can still
+// execute was then lexed either under utf8 or as pure ASCII, and both read the same
+// byte-wise. "Non-ASCII" here includes 0x7F (see charset_ascii_measured). If the session
+// has had a charset that is not even measured (swe7), ALL prepared text is refused:
+// under swe7 a pure-ASCII statement is lexed differently too.
+inline bool prepared_text_scan_unsafe(bool session_had_non_utf8_charset, const char *query,
+                                      size_t len, bool session_had_unmeasured_charset = false) {
+  if (session_had_unmeasured_charset) return true;
+  if (!session_had_non_utf8_charset) return false;
+  for (size_t i = 0; i < len; ++i)
+    if (static_cast<unsigned char>(query[i]) >= 0x7F) return true;
+  return false;
+}
+
+// True when a statement event does not show the session's client charset. The server
+// hands audit consumers a PREPARE statement rewritten as "PREPARE <name> FROM ..."
+// (sql_rewrite.cc Rewriter_prepare, so that the prepared text stays out of logs), and
+// reports the rewritten text's charset, which is always "binary", in place of
+// character_set_client. That text can only be the rewritten one: as client text it is a
+// syntax error and raises no statement event. Other rewritten statements (the ones that
+// carry passwords) are not recognised here and read as a binary client charset, which is
+// the fail-closed side.
+inline bool event_hides_client_charset(std::string_view cmd, std::string_view reported_charset,
+                                       const char *query, size_t len) {
+  static constexpr std::string_view kTail = " FROM ...";
+  return cmd == "prepare" && ieq(reported_charset, "binary") && len > kTail.size() &&
+         std::string_view(query, len).substr(len - kTail.size()) == kTail;
 }
 
 inline const char *read_only_violation(std::string_view cmd, const char *query, size_t len,
@@ -523,8 +675,12 @@ inline bool within_floor(std::string_view value, unsigned long long floor) {
 // to anything but a literal (DEFAULT, an expression, a variable).
 inline bool set_raises_time_limit(const std::vector<Token> &t, unsigned long long floor) {
   for (size_t i = 0; i < t.size(); ++i) {
-    if (t[i].kind != Token::kWord) continue;
-    if (t[i].text != "MAX_EXECUTION_TIME" && t[i].text != "@@MAX_EXECUTION_TIME") continue;
+    // The variable name may be quoted: SET `max_execution_time` = 0,
+    // SET @@session.`max_execution_time` = 0 and SET @@`max_execution_time` = 0 all
+    // assign the system variable.
+    const bool name = (t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
+                      ieq(t[i].text, "MAX_EXECUTION_TIME");
+    if (!name && !(t[i].kind == Token::kWord && t[i].text == "@@MAX_EXECUTION_TIME")) continue;
     size_t j = i + 1;
     if (j < t.size() && t[j].kind == Token::kPunct && t[j].text == ":") ++j;
     if (!(j < t.size() && t[j].kind == Token::kPunct && t[j].text == "=")) continue;  // not assigned
@@ -571,15 +727,17 @@ inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long f
 }
 
 // Returns "mcp.max_execution_time_ms" when the statement would lift the floor, or nullptr.
-// floor == 0 disables the check. Text is read in both quoting modes, as for read_only.
+// floor == 0 disables the check. Text is read in every quoting mode, as for read_only
+// (under ANSI_QUOTES "max_execution_time" is a quoted variable name).
 inline const char *time_limit_violation(std::string_view cmd, const char *query, size_t len,
                                         unsigned long long floor, unsigned long server_version = 0) {
   if (floor == 0) return nullptr;
   if (hint_raises_time_limit(query, len, floor)) return "mcp.max_execution_time_ms";
   if (cmd == "set_option") {
     for (bool escapes : {true, false})
-      if (set_raises_time_limit(tokenize(query, len, escapes, false, server_version), floor))
-        return "mcp.max_execution_time_ms";
+      for (bool ansi : {false, true})
+        if (set_raises_time_limit(tokenize(query, len, escapes, ansi, server_version), floor))
+          return "mcp.max_execution_time_ms";
   }
   return nullptr;
 }
@@ -807,7 +965,7 @@ inline bool dotted_at(const std::vector<Token> &t, size_t i) {
 // words, but ieq keeps the intent explicit and auditable) and restricted to unquoted
 // words — a backquoted `from` is a column name, not a keyword.
 inline bool kw_is(const Token &tk, std::string_view w) {
-  return tk.kind == Token::kWord && ieq(tk.text, w);
+  return tk.kind == Token::kWord && !tk.ident_only && ieq(tk.text, w);
 }
 
 // Original identifier spelling for CTE name comparison: backquoted/ANSI-quoted
@@ -819,15 +977,52 @@ inline std::string_view ident_spelling(const Token &tk) {
   return tk.orig.empty() ? std::string_view(tk.text) : std::string_view(tk.orig);
 }
 
-// FROM in SHOW [FULL] TABLES FROM <db> or SHOW TABLE STATUS FROM <db> introduces a
-// database operand (sql_yacc.yy opt_db: from_or_in ident), not a table reference.
+// FROM that introduces the database operand of a SHOW statement (sql_yacc.yy opt_db:
+// from_or_in ident), not a table reference. The forms, as the grammar of 8.4.11, 9.7.2 and
+// 26.10.0 spells them (opt_show_cmd_type is [EXTENDED] [FULL], COLUMNS also lexes FIELDS,
+// keys_or_index is INDEX | INDEXES | KEYS):
+//   SHOW [EXTENDED] [FULL] TABLES opt_db          SHOW TABLE STATUS opt_db
+//   SHOW [FULL] TRIGGERS opt_db                   SHOW OPEN TABLES opt_db
+//   SHOW EVENTS opt_db
+//   SHOW [EXTENDED] [FULL] COLUMNS from_or_in table_ident opt_db
+//   SHOW [EXTENDED] keys_or_index from_or_in table_ident opt_db
+// The whole prefix from SHOW up to this FROM must match one of them token for token, so
+// the exemption cannot reach a FROM anywhere else (a WHERE subquery's FROM is still a
+// table position). In the last two forms the FIRST from_or_in names a table and stays a
+// table position; only the second one, right after a one- or two-part table name, is the
+// database operand. Anything else (a spelling the grammar refuses included) returns false
+// and is scanned as a table reference: fail closed.
 inline bool is_show_db_from(const std::vector<Token> &t, size_t stmt_start, size_t from_pos) {
-  if (stmt_start >= t.size() || !kw_is(t[stmt_start], "SHOW")) return false;
-  if (from_pos == stmt_start + 2) return kw_is(t[stmt_start + 1], "TABLES");
-  if (from_pos == stmt_start + 3)
-    return (kw_is(t[stmt_start + 1], "FULL") && kw_is(t[stmt_start + 2], "TABLES")) ||
-           (kw_is(t[stmt_start + 1], "TABLE") && kw_is(t[stmt_start + 2], "STATUS"));
-  return false;
+  if (from_pos >= t.size() || stmt_start >= from_pos || !kw_is(t[stmt_start], "SHOW"))
+    return false;
+  // Keyword k of the prefix (always before from_pos, so in range).
+  const auto kw = [&](size_t k, std::string_view w) { return k < from_pos && kw_is(t[k], w); };
+  const auto ident = [&](size_t k) {
+    return k < from_pos && (t[k].kind == Token::kWord || t[k].kind == Token::kQuotedIdent);
+  };
+  size_t p = stmt_start + 1;
+  if (kw(p, "TABLE") && kw(p + 1, "STATUS")) return from_pos == p + 2;
+  if (kw(p, "OPEN") && kw(p + 1, "TABLES")) return from_pos == p + 2;
+  if (kw(p, "EVENTS")) return from_pos == p + 1;
+  const bool extended = kw(p, "EXTENDED");
+  if (extended) ++p;
+  const bool full = kw(p, "FULL");
+  if (full) ++p;
+  if (kw(p, "TABLES")) return from_pos == p + 1;
+  if (kw(p, "TRIGGERS")) return !extended && from_pos == p + 1;
+  const bool columns = kw(p, "COLUMNS") || kw(p, "FIELDS");
+  const bool keys = !full && (kw(p, "INDEX") || kw(p, "INDEXES") || kw(p, "KEYS"));
+  if (!columns && !keys) return false;
+  size_t q = p + 1;  // the first from_or_in: it introduces the table
+  if (!kw(q, "FROM") && !kw(q, "IN")) return false;
+  ++q;  // table_ident: ident | ident . ident
+  if (!ident(q)) return false;
+  ++q;
+  if (q < from_pos && t[q].kind == Token::kPunct && t[q].text == ".") {
+    if (!ident(q + 1)) return false;
+    q += 2;
+  }
+  return q == from_pos;  // this FROM is the second from_or_in: opt_db
 }
 
 // TABLE in SHOW TABLE STATUS (SHOW TABLE_SYM STATUS_SYM): STATUS is a keyword, not a
@@ -847,7 +1042,7 @@ inline bool is_write_mod(const Token &tk) {
 
 // Keywords that cannot immediately precede an implicit table alias.
 inline bool cannot_precede_alias(const Token &tk) {
-  if (tk.kind != Token::kWord) return false;
+  if (tk.kind != Token::kWord || tk.ident_only) return false;
   static constexpr std::string_view kKw[] = {
       "SELECT", "FROM", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER",
       "CROSS", "NATURAL", "STRAIGHT_JOIN", "ON", "USING", "WHERE", "AS",

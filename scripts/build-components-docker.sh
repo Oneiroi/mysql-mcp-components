@@ -9,7 +9,8 @@
 #   e.g. scripts/build-components-docker.sh mysql-8.4.11 dist/mcp-8.4.11
 #        BUILD_ENDPOINT=ON scripts/build-components-docker.sh mysql-26.10.0 dist/mcp-26.10.0
 # MCP_GUARD_TEST_HOOKS=ON (test builds only; default OFF) builds component_mcp_guard with the
-# test-only kill-identity mismatch fault-injection sysvar. Never enable for release artifacts.
+# test-only fault-injection sysvars (kill-identity mismatch, dropped statement end). Never
+# enable for release artifacts.
 # Output in out-dir: component_mcp_guard.so, mcp_guard.json, component_mcp_session_probe.so,
 # and component_mcp.so and mcp.json with BUILD_ENDPOINT=ON. The MySQL source tree is kept in
 # mysql-server-<tag>/ for reuse (configured per architecture in bld-<arch>/).

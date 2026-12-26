@@ -13,7 +13,7 @@ project(MySQLMcpComponents LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(MCP_GUARD_TEST_HOOKS "Test-only kill-identity mismatch fault injection sysvar (never for release artifacts)" OFF)
+option(MCP_GUARD_TEST_HOOKS "Test-only fault injection sysvars: kill-identity mismatch, dropped statement end (never for release artifacts)" OFF)
 
 if(NOT DEFINED MYSQL_SOURCE_DIR OR
    NOT EXISTS "${MYSQL_SOURCE_DIR}/include/mysql/components/component_implementation.h")

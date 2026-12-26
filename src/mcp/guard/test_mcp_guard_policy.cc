@@ -1297,6 +1297,99 @@ int main() {
   expect_pfs("SELECT * FROM (SELECT * FROM threads) x", "performance_schema", true, true);
   // SHOW database operand still must not mask a later real PFS reference
   expect_pfs("SHOW TABLES FROM d1 LIKE '%'", "performance_schema", true, false);
+  // Every SHOW form with a database operand (sql_yacc.yy opt_db), FROM and IN spellings.
+  for (const char *q : {"SHOW EXTENDED TABLES FROM d1", "SHOW EXTENDED FULL TABLES FROM d1",
+                        "SHOW TRIGGERS FROM d1", "SHOW FULL TRIGGERS FROM d1",
+                        "SHOW TRIGGERS IN d1 LIKE 't%'", "SHOW EVENTS FROM d1",
+                        "SHOW EVENTS FROM d1 WHERE Name = 'e'", "SHOW OPEN TABLES FROM d1",
+                        "SHOW OPEN TABLES IN d1", "show triggers from threads",
+                        "SHOW EVENTS FROM `events_statements_current`",
+                        "USE performance_schema; SHOW TRIGGERS FROM d1",
+                        "SELECT 1; SHOW OPEN TABLES FROM d1",
+                        // The second from_or_in of SHOW COLUMNS / SHOW INDEX is the database.
+                        "SHOW COLUMNS IN t FROM d1", "SHOW FIELDS IN t FROM d1",
+                        "SHOW FULL COLUMNS IN t FROM d1", "SHOW EXTENDED FULL COLUMNS IN t FROM d1",
+                        "SHOW COLUMNS IN `t` FROM `d1` LIKE 'i%'",
+                        "SHOW COLUMNS FROM global_status FROM d1",
+                        "SHOW COLUMNS FROM d2.global_status FROM d1",
+                        "SHOW COLUMNS FROM d2.t FROM d1", "SHOW INDEX IN t FROM d1",
+                        "SHOW INDEXES IN t FROM d1", "SHOW KEYS IN t FROM d1",
+                        "SHOW EXTENDED INDEX IN t FROM d1",
+                        "SHOW INDEX FROM global_variables FROM d1 WHERE Key_name = 'x'",
+                        "SHOW COLUMNS IN t FROM threads", "SHOW COLUMNS FROM d2.t IN d1"})
+    expect_pfs(q, "performance_schema", true, false);
+  // Fail closed. The FIRST from_or_in of SHOW COLUMNS / SHOW INDEX names a table: still a
+  // table position (also when a database operand follows it).
+  for (const char *q : {"SHOW COLUMNS FROM threads", "SHOW FULL COLUMNS FROM threads",
+                        "SHOW INDEX FROM threads", "SHOW KEYS FROM threads",
+                        "SHOW EXTENDED INDEXES FROM threads",
+                        "SHOW COLUMNS FROM threads FROM d1", "SHOW INDEX FROM threads FROM d1",
+                        "SHOW COLUMNS FROM threads LIKE 'x'",
+                        "SHOW COLUMNS FROM performance_schema.threads FROM d1",
+                        // A subquery after the database operand is still scanned.
+                        "SHOW TRIGGERS FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0",
+                        "SHOW EVENTS FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0",
+                        "SHOW OPEN TABLES FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0",
+                        "SHOW COLUMNS IN t FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0",
+                        "SHOW INDEX IN t FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0",
+                        "SHOW INDEX FROM global_status FROM d1 WHERE EXISTS (SELECT 1 FROM threads)",
+                        "SHOW TRIGGERS FROM d1 WHERE EXISTS (SELECT 1 FROM performance_schema.threads)",
+                        // The exemption does not outlive its statement, nor reach a later FROM.
+                        "SHOW TRIGGERS FROM d1; SELECT * FROM threads",
+                        "SHOW EVENTS FROM d1; SHOW COLUMNS FROM threads",
+                        "SELECT * FROM threads; SHOW EVENTS FROM d1",
+                        // Prefixes the grammar does not have get no exemption.
+                        "SHOW EXTENDED TRIGGERS FROM threads", "SHOW FULL EVENTS FROM threads",
+                        "SHOW FULL INDEX IN t FROM threads", "SHOW OPEN FULL TABLES FROM threads",
+                        "SHOW COLUMNS FROM threads", "SHOW COLUMNS IN a.b.c FROM threads",
+                        "SHOW COLUMNS IN t t2 FROM threads", "SHOW CREATE TABLE threads",
+                        "SHOW BINLOG EVENTS FROM threads", "SHOW PROFILE FROM threads",
+                        // SHOW that does not start the statement is not a SHOW statement.
+                        "SELECT SHOW, EVENTS FROM threads", "EXPLAIN SELECT 1 FROM threads"})
+    expect_pfs(q, "performance_schema", true, true);
+  // An unknown current schema fails closed on the table operand, not on the database one.
+  expect_pfs("SHOW TRIGGERS FROM d1", "", false, false);
+  expect_pfs("SHOW COLUMNS IN t FROM d1", "", false, false);
+  expect_pfs("SHOW COLUMNS FROM t FROM d1", "", false, true);
+  // KNOWN OVER-BLOCK (fail closed): an unqualified first operand is checked against the
+  // CURRENT schema although the trailing database operand says where the table is.
+  expect_pfs("SHOW COLUMNS FROM t FROM d1", "performance_schema", true, true);
+  expect_pfs("SHOW COLUMNS FROM t FROM d1", "d1", true, false);
+  // Prepared-statement text: non-ASCII bytes are refused once the session has had a
+  // client charset other than utf8, whatever the charset is at execution.
+  {
+    const std::string gbk_ps = std::string("SELECT '") + "\xe0\x5c" + "\\'" + "', LOAD_FILE('/etc/hostname')";
+    if (!prepared_text_scan_unsafe(true, gbk_ps.data(), gbk_ps.size()) ||
+        prepared_text_scan_unsafe(false, gbk_ps.data(), gbk_ps.size()) ||
+        prepared_text_scan_unsafe(true, "SELECT 1", 8) ||
+        prepared_text_scan_unsafe(false, "SELECT 1", 8) ||
+        prepared_text_scan_unsafe(true, "", 0)) {
+      std::printf("FAIL prepared_text_scan_unsafe predicate mismatch\n");
+      ++failures;
+    }
+    // A PREPARE event carries the server's rewritten text and its charset, not the client's.
+    const auto hides = [](const char *cmd, const char *cs, const char *q) {
+      return event_hides_client_charset(cmd, cs, q, std::strlen(q));
+    };
+    if (!hides("prepare", "binary", "PREPARE s FROM ...") ||
+        !hides("prepare", "BINARY", "PREPARE `my stmt` FROM ...") ||
+        hides("prepare", "gbk", "PREPARE s FROM ...") ||
+        hides("prepare", "binary", "PREPARE s FROM 'SELECT 1'") ||
+        hides("prepare", "binary", "PREPARE s FROM @q") ||
+        hides("prepare", "binary", " FROM ...") || hides("prepare", "binary", "") ||
+        hides("select", "binary", "SELECT 1 FROM ...") ||
+        hides("execute", "binary", "EXECUTE s") ||
+        hides("set_option", "binary", "SET PASSWORD FROM ...")) {
+      std::printf("FAIL event_hides_client_charset predicate mismatch\n");
+      ++failures;
+    }
+    // Why it is needed: read as utf8 (the charset at EXECUTE) the same bytes pass both scans.
+    if (charset_text_scan_unsafe("utf8mb4", gbk_ps.data(), gbk_ps.size()) ||
+        read_only_violation("select", gbk_ps.data(), gbk_ps.size(), 80411, "utf8mb4") != nullptr) {
+      std::printf("FAIL gbk prepared payload no longer passes the utf8 reading (test premise)\n");
+      ++failures;
+    }
+  }
   expect_pfs("SELECT * FROM threads UNION SELECT 1", "performance_schema", true, true);
   {
     // GBK exact server-verified bytes: guard previously returned nullptr while server ran LOAD_FILE.
@@ -1469,6 +1562,164 @@ int main() {
           read_only_violation("select", clean.data(), clean.size(), 80411, cs) != nullptr) {
         std::printf("FAIL charset %s: clean non-ASCII string denied\n", cs); ++failures;
       }
+    }
+  }
+
+  // ----- Second review of PR 19 ------------------------------------------------------------
+  {
+    // '@' ends a word and starts a variable token (MY_LEX_USER_END / MY_LEX_HOSTNAME /
+    // MY_LEX_SYSTEM_VAR); a word directly before ".identifier" is an identifier.
+    const auto toks = [](const char *q) {
+      std::string out;
+      for (const Token &tk : tokenize(q, std::strlen(q))) {
+        if (!out.empty()) out.push_back(' ');
+        out += tk.text;
+        if (tk.ident_only) out += "!";
+      }
+      return out;
+    };
+    const auto expect_toks = [&](const char *q, const char *want) {
+      const std::string got = toks(q);
+      if (got != want) {
+        std::printf("FAIL tokens %-30s got [%s] want [%s]\n", q, got.c_str(), want);
+        ++failures;
+      }
+    };
+    expect_toks("SET@@global.x=1", "SET @@GLOBAL! . X = 1");
+    expect_toks("SET@@max_execution_time=0", "SET @@MAX_EXECUTION_TIME = 0");
+    expect_toks("(SELECT@a:=1)", "( SELECT @A : = 1 )");
+    expect_toks("@a.b.c FROM", "@A.B.C FROM");
+    expect_toks("@a$_1,x", "@A$_1 , X");
+    expect_toks("@'a' x", "@ X");
+    expect_toks("@`a` x", "@ a X");
+    expect_toks("@@`a`", "@@ a");
+    expect_toks("root@localhost", "ROOT @LOCALHOST");
+    expect_toks("a@@b", "A @@B");
+    expect_toks("@1e5FROM", "@1E5FROM");
+    expect_toks("where.a", "WHERE! . A");
+    expect_toks("where .a", "WHERE . A");
+    expect_toks("where. a", "WHERE . A");
+    expect_toks("a.b.c", "A! . B! . C");
+    expect_toks("from.5x", "FROM! . 5X");
+    expect_toks("`where`.a", "where . A");
+  }
+  // 1. A keyword written directly before '@'.
+  expect_ro("set_option", "SET@@global.max_connections=1", true);
+  expect_ro("set_option", "SET@@persist.max_connections=1", true);
+  expect_ro("set_option", "SET@@persist_only.max_connections=1", true);
+  expect_ro("set_option", "SET@@session.sql_mode=''", false);
+  expect_ro("set_option", "SET@a=1", false);
+  expect_hidden("set_option", "SET @x=(SELECT@a:=authentication_string FROM mysql.user LIMIT 1)", true);
+  expect_hidden("do", "DO (SELECT@a:=authentication_string FROM mysql.user LIMIT 1)", true);
+  expect_hidden("set_option", "SET @x=@a", false);
+  expect_pfs("SELECT (SELECT@a:=processlist_info FROM threads LIMIT 1)", "performance_schema", true, true);
+  expect_pfs("SELECT@a:=1 FROM threads", "performance_schema", true, true);
+  expect_pfs("SELECT 1 FROM@a", "performance_schema", true, false);
+  expect_pfs("SELECT 1 INTO@a FROM d1.t", "performance_schema", true, false);
+  {
+    // 1 and 2: the time floor, with '@' glued to SET and with quoted variable names.
+    struct { const char *sql; bool denied; } cases[] = {
+        {"SET@@max_execution_time=0", true},
+        {"SET@@session.max_execution_time=0", true},
+        {"SET `max_execution_time`=0", true},
+        {"SET @@session.`max_execution_time`=0", true},
+        {"SET @@`max_execution_time`=0", true},
+        {"SET SESSION `max_execution_time`=0", true},
+        {"SET \"max_execution_time\"=0", true},  // ANSI_QUOTES reading
+        {"SET `max_execution_time`=500", false},
+        {"SET@@max_execution_time=500", false},
+        {"SET @max_execution_time=0", false},  // a user variable
+    };
+    for (const auto &c : cases) {
+      const char *why = time_limit_violation("set_option", c.sql, std::strlen(c.sql), 1000);
+      if ((why != nullptr) != c.denied) {
+        std::printf("FAIL time limit %-45s want %s\n", c.sql, c.denied ? "deny" : "allow");
+        ++failures;
+      }
+    }
+  }
+  // 3. A reserved word as a table alias, written before ".column": an identifier on the
+  // server, so it must not switch the clause and disarm the table-list comma after it.
+  expect_pfs("SELECT * FROM (SELECT 1 a) AS `where` JOIN (SELECT 1 a) AS d ON where.a = d.a, threads",
+             "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1 a) AS `set` JOIN (SELECT 1 a) AS d ON set.a = d.a, threads",
+             "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1 a) AS `limit` JOIN (SELECT 1 a) AS d ON limit.a = d.a, threads",
+             "performance_schema", true, true);
+  expect_pfs("SELECT * FROM (SELECT 1 a) AS `select` JOIN (SELECT 1 a) AS d ON (select.a) = d.a, threads",
+             "performance_schema", true, true);
+  expect_pfs("SELECT * FROM d1.t AS `where` JOIN d1.u AS d ON where.a = d.a, d1.v",
+             "performance_schema", true, false);
+  expect_pfs("SELECT where.a FROM (SELECT 1 a) AS `where`", "performance_schema", true, false);
+  expect_pfs("SELECT * FROM d1.t WHERE a IN (1, 2), threads", "performance_schema", true, false);
+  {
+    // 4. Charsets: utf8 is read as the server reads it; a measured charset is safe for
+    // bytes 0x00-0x7E; anything else (swe7, an unknown name) only for the recovery SET.
+    const auto unsafe = [](const char *cs, const std::string &q) {
+      return charset_text_scan_unsafe(cs, q.data(), q.size());
+    };
+    const auto expect_unsafe = [&](const char *cs, const std::string &q, bool want) {
+      if (unsafe(cs, q) != want) {
+        std::printf("FAIL charset %s: [%s] want %s\n", cs, q.c_str(), want ? "unsafe" : "safe");
+        ++failures;
+      }
+    };
+    for (const char *cs : {"swe7", "SWE7", "klingon", "utf16"}) {
+      expect_unsafe(cs, "SELECT 1", true);
+      expect_unsafe(cs, "SELECT * FROM global_status ~WHERE, threads", true);
+      expect_unsafe(cs, "SET NAMES utf8mb4", false);
+      expect_unsafe(cs, "  set names UTF8MB4 ;\n", false);
+      expect_unsafe(cs, "SET NAMES utf8mb4, @a=1", true);
+      expect_unsafe(cs, "SET NAMES utf8mb4; SELECT 1", true);
+      expect_unsafe(cs, "SET NAMES latin1", true);
+      expect_unsafe(cs, "", true);
+      if (read_only_violation("select", "SELECT 1", 8, 80411, cs) == nullptr ||
+          read_only_violation("set_option", "SET NAMES utf8mb4", 17, 80411, cs) != nullptr) {
+        std::printf("FAIL charset %s: read_only decision\n", cs); ++failures;
+      }
+    }
+    for (const char *cs : {"latin1", "latin2", "cp1251", "gbk", "binary", "ascii", "macroman"}) {
+      expect_unsafe(cs, "SELECT 1", false);
+      expect_unsafe(cs, "SELECT 2 --\x7f 5", true);  // 0x7F after "--" is not a comment everywhere
+      expect_unsafe(cs, "SELECT '\xe9'", true);
+    }
+    for (const char *cs : {"utf8mb4", "utf8mb3", "utf8", ""}) {
+      expect_unsafe(cs, "SELECT 2 --\x7f 5", false);
+      expect_unsafe(cs, "SELECT '\xc3\xa9'", false);
+    }
+  }
+
+  {
+    // Client statements: utf8mb4 only. "binary" is what the server reports for rewritten
+    // statements and is left to the measured-charset rule.
+    const auto refused = [](const char *cs, const std::string &q) {
+      return client_charset_refused(cs, q.data(), q.size());
+    };
+    for (const char *cs : {"latin1", "gbk", "swe7", "ascii", "klingon", ""}) {
+      if (!refused(cs, "SELECT 1") || refused(cs, "SET NAMES utf8mb4") ||
+          refused(cs, " set names utf8mb4;") || !refused(cs, "SET NAMES utf8mb3") ||
+          !refused(cs, "SET NAMES utf8mb4; SELECT 1")) {
+        std::printf("FAIL client charset %s: decision\n", cs); ++failures;
+      }
+    }
+    for (const char *cs : {"utf8mb4", "UTF8MB4", "utf8mb3", "utf8", "binary"}) {
+      if (refused(cs, "SELECT 1") || refused(cs, "SELECT '\xc3\xa9'")) {
+        std::printf("FAIL client charset %s: refused\n", cs); ++failures;
+      }
+    }
+    if (charset_unmeasured("latin1") || charset_unmeasured("utf8mb4") ||
+        charset_unmeasured("binary") || !charset_unmeasured("swe7") ||
+        !charset_unmeasured("klingon")) {
+      std::printf("FAIL charset_unmeasured\n"); ++failures;
+    }
+    // Prepared text: after an unmeasured charset everything is refused; after a measured
+    // one, bytes outside 0x00-0x7E.
+    if (!prepared_text_scan_unsafe(false, "SELECT 1", 8, true) ||
+        !prepared_text_scan_unsafe(true, "SELECT 1", 8, true) ||
+        prepared_text_scan_unsafe(true, "SELECT 1", 8, false) ||
+        !prepared_text_scan_unsafe(true, "SELECT 2 --\x7f 5", 14, false) ||
+        prepared_text_scan_unsafe(false, "SELECT '\xc3\xa9'", 11, false)) {
+      std::printf("FAIL prepared_text_scan_unsafe with unmeasured flag\n"); ++failures;
     }
   }
 
