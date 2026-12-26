@@ -1936,7 +1936,10 @@ int main() {
                           read_only_violation("select", q->data(), q->size(), r) != nullptr;
       const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - t0).count();
-      if (denied || ms > 2000) {
+      // The bound is far above the measured cost (about 1 s without optimisation, 2 s
+      // on a CI runner) and far below what the quadratic lookup took: it catches a
+      // return of that, not a slow machine.
+      if (denied || ms > 15000) {
         std::printf("FAIL scan cost: %zu bytes, %zu readings, %ld ms, denied=%d\n", q->size(),
                     r.tokens.size(), ms, denied ? 1 : 0);
         ++failures;
