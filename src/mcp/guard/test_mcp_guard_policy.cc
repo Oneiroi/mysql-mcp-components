@@ -49,11 +49,20 @@ static void expect_hidden(const char *cmd, const char *sql, bool hidden) {
 
 // server_version defaults to 0: every executable-comment body stays code (the
 // conservative reading the production guard no longer needs — it passes MYSQL_VERSION_ID).
+// Most of these cases were written for a scanner that recognised table positions and CTE
+// scopes, and many expected a statement to be ALLOWED while performance_schema was the
+// current schema (or the schema was unknown). The rule now refuses every statement there
+// (but USE and SELECT DATABASE(), tested separately), so for those schemas the expected
+// result is a denial whatever the case says; the cases stay as inputs the rule must
+// refuse. With another current schema the case's own expectation applies. The last
+// parameter (CTE name case sensitivity) no longer has a meaning.
 static void expect_pfs(const char *sql, const char *schema, bool schema_known, bool denied,
-                       unsigned long server_version = 0, bool case_insensitive_cte = false) {
-  if (reads_pfs_history(sql, std::strlen(sql), schema, schema_known, server_version,
-                        case_insensitive_cte) != denied) {
-    std::printf("FAIL PFS history %-70s want %s\n", sql, denied ? "deny" : "allow");
+                       unsigned long server_version = 0, bool = false) {
+  const bool want = denied || !schema_known || ieq(schema, "performance_schema");
+  if (reads_pfs_history("select", sql, std::strlen(sql), schema, schema_known, server_version) !=
+      want) {
+    std::printf("FAIL PFS %-70s schema %s want %s\n", sql, schema_known ? schema : "(unknown)",
+                want ? "deny" : "allow");
     ++failures;
   }
 }
@@ -417,7 +426,8 @@ int main() {
     auto check_pfs_time_bound = [](const char *label, const std::string &sql,
                                    const char *schema, bool expect_deny, long max_ms) {
       const auto t0 = std::chrono::steady_clock::now();
-      const bool denied = reads_pfs_history(sql.c_str(), sql.size(), schema, true, 80411);
+      const bool denied =
+          reads_pfs_history("select", sql.c_str(), sql.size(), schema, true, 80411);
       const auto t1 = std::chrono::steady_clock::now();
       const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
       if (denied != expect_deny || ms > max_ms) {
@@ -432,29 +442,12 @@ int main() {
     for (int k = 0; k < 12000; ++k) const12k += (k ? ",1" : "1");
     check_pfs_time_bound("12000-constant list (d1)", const12k, "d1", false, 2000);
     check_pfs_time_bound("12000-constant list (performance_schema)", const12k,
-                         "performance_schema", false, 2000);
+                         "performance_schema", true, 2000);
     std::string tbl12k = "SELECT * FROM d1.t";
     for (int k = 0; k < 11999; ++k) tbl12k += ", d" + std::to_string(k) + ".t";
     tbl12k += ", events_statements_current";
     check_pfs_time_bound("12000-table list ending in unqualified PFS table", tbl12k,
                          "performance_schema", true, 2000);
-  }
-  // Chunk-1 compatibility correction: INTO arms the immediate reference candidate (the
-  // old classifier treated an identifier right after INTO as a table position) but a
-  // comma after it is a variable-list comma, not a table-list comma.
-  {
-    const char *q = "SELECT a INTO @x, events_statements_x FROM d1.t";
-    std::vector<Token> tk = tokenize(q, std::strlen(q));
-    ScanCtx ctx = scan_context(tk);
-    size_t ix = 0, iev = 0;
-    for (size_t k = 0; k < tk.size(); ++k) {
-      if (tk[k].text == "@X") ix = k;
-      if (ieq(tk[k].text, "EVENTS_STATEMENTS_X")) iev = k;
-    }
-    if (!ctx.table_start[ix] || ctx.table_start[iev]) {
-      std::printf("FAIL INTO variable-list comma classification\n");
-      ++failures;
-    }
   }
   // INTO still arms the immediate candidate: OUTFILE right after INTO is a
   // table-position identifier (denied under a PFS current schema, as the old
@@ -893,13 +886,13 @@ int main() {
   // Three-part references with a non-allow-listed middle name are denied; an allow-listed
   // middle table name passes because pfs_table_allowed is checked on the token after '.'.
   expect_pfs("SELECT performance_schema.events_statements_current.SQL_TEXT FROM d1.t AS performance_schema", "d1", true, true);
-  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, false);  // allow-listed table
+  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, true);  // allow-listed table
   expect_pfs("SELECT performance_schema.i FROM (d1.t AS performance_schema) x WHERE performance_schema.i > 0", "d1", true, true);
   // A COLUMN alias named performance_schema never exempts a following reference either;
   // the 2-part performance_schema.i reference is denied (MySQL itself rejects the query
   // because a column alias is not visible in WHERE).
   expect_pfs("SELECT 1 AS performance_schema FROM d1.t WHERE performance_schema.i = 1", "d1", true, true);
-  expect_pfs("SELECT 1 AS performance_schema FROM d1.t", "d1", true, false);
+  expect_pfs("SELECT 1 AS performance_schema FROM d1.t", "d1", true, true);
 
   // --- Multi-DELETE with a schema-qualified target (live-probed on 8.4.11) ------------------
   // MySQL 8.4.11 REJECTS a schema-qualified multi-DELETE target outright:
@@ -1276,7 +1269,7 @@ int main() {
     full += post;
     // After -- line ends at NUL (comment content ' x ' skipped; note preceding 'FROM ' before --:
     // server sees SELECT 1 FROM <comment> performance_schema.threads -> FROM table follows NUL!
-    if (!reads_pfs_history(full.data(), full.size(), "d1", true, 80411)) {
+    if (!reads_pfs_history("select", full.data(), full.size(), "d1", true, 80411)) {
       std::printf("FAIL embedded-NUL -- comment did not resume tokens after NUL\n");
       ++failures;
     }
@@ -1580,7 +1573,6 @@ int main() {
       for (const Token &tk : tokenize(q, std::strlen(q))) {
         if (!out.empty()) out.push_back(' ');
         out += tk.text;
-        if (tk.ident_only) out += "!";
       }
       return out;
     };
@@ -1591,7 +1583,7 @@ int main() {
         ++failures;
       }
     };
-    expect_toks("SET@@global.x=1", "SET @@GLOBAL! . X = 1");
+    expect_toks("SET@@global.x=1", "SET @@GLOBAL . X = 1");
     expect_toks("SET@@max_execution_time=0", "SET @@MAX_EXECUTION_TIME = 0");
     expect_toks("(SELECT@a:=1)", "( SELECT @A : = 1 )");
     expect_toks("@a.b.c FROM", "@A.B.C FROM");
@@ -1602,11 +1594,11 @@ int main() {
     expect_toks("root@localhost", "ROOT @LOCALHOST");
     expect_toks("a@@b", "A @@B");
     expect_toks("@1e5FROM", "@1E5FROM");
-    expect_toks("where.a", "WHERE! . A");
+    expect_toks("where.a", "WHERE . A");
     expect_toks("where .a", "WHERE . A");
     expect_toks("where. a", "WHERE . A");
-    expect_toks("a.b.c", "A! . B! . C");
-    expect_toks("from.5x", "FROM! . 5X");
+    expect_toks("a.b.c", "A . B . C");
+    expect_toks("from.5x", "FROM . 5X");
     expect_toks("`where`.a", "where . A");
   }
   // 1. A keyword written directly before '@'.
@@ -1841,6 +1833,116 @@ int main() {
     if (read_only_violation("select", "SELECT 1", 8, 80411, "latin1") != nullptr) {
       std::printf("FAIL latin1 <A0>: pure-ASCII SELECT 1 denied under latin1\n");
       ++failures;
+    }
+  }
+
+  // ----- Fourth review of PR 19: the position scanner is gone ---------------------------
+  {
+    const auto expect_p = [](const char *cmd, const char *sql, const char *schema, bool known,
+                             bool want) {
+      if (reads_pfs_history(cmd, sql, std::strlen(sql), schema, known, 80411) != want) {
+        std::printf("FAIL pfs rule %-10s %-60s schema %s want %s\n", cmd, sql, schema,
+                    want ? "deny" : "allow");
+        ++failures;
+      }
+    };
+    // The bypass: a WITH nested in a CTE body made the scanner take the physical table
+    // for a CTE. In performance_schema every statement is refused now.
+    const char *ps = "performance_schema";
+    expect_p("select", "WITH a AS (WITH threads AS (SELECT 1) SELECT 1) SELECT PROCESSLIST_INFO FROM threads", ps, true, true);
+    expect_p("select", "WITH a AS (SELECT 1), b AS (WITH threads AS (SELECT 1) SELECT 1) SELECT * FROM threads", ps, true, true);
+    expect_p("select", "WITH threads AS (SELECT 1) SELECT * FROM threads", ps, true, true);
+    expect_p("select", "SELECT 1", ps, true, true);
+    expect_p("select", "SELECT * FROM global_status", ps, true, true);
+    expect_p("select", "SELECT 1", "PERFORMANCE_SCHEMA", true, true);
+    expect_p("select", "SELECT 1", "", false, true);
+    expect_p("show_tables", "SHOW TABLES", ps, true, true);
+    expect_p("prepare", "PREPARE s FROM 'SELECT * FROM threads'", ps, true, true);
+    // The way out.
+    expect_p("change_db", "USE d1", ps, true, false);
+    expect_p("change_db", "USE d1", "", false, false);
+    expect_p("select", "SELECT DATABASE()", ps, true, false);
+    expect_p("select", "SELECT DATABASE(), (SELECT COUNT(*) FROM threads)", ps, true, true);
+    // Going in is not refused; everything after it is.
+    expect_p("change_db", "USE performance_schema", "d1", true, false);
+    // Elsewhere: only performance_schema.<allow-listed table>.
+    expect_p("select", "SELECT * FROM performance_schema.global_status", "d1", true, false);
+    expect_p("select", "SELECT * FROM `performance_schema`.`global_variables` v", "d1", true, false);
+    expect_p("select", "SELECT performance_schema.global_status.VARIABLE_NAME FROM performance_schema.global_status", "d1", true, false);
+    expect_p("select", "SELECT * FROM performance_schema.mcp_tool_calls", "d1", true, false);
+    expect_p("select", "WITH a AS (WITH b AS (SELECT 1) SELECT 1) SELECT * FROM a", "d1", true, false);
+    expect_p("select", "SELECT 'performance_schema.threads', \"performance_schema\"", "d1", true, true);  // ANSI reading
+    expect_p("select", "SELECT 'performance_schema.threads'", "d1", true, false);
+    expect_p("select", "SELECT * FROM performance_schema.threads", "d1", true, true);
+    expect_p("select", "SELECT * FROM PERFORMANCE_SCHEMA . threads", "d1", true, true);
+    expect_p("select", "SELECT * FROM performance_schema 1.e.threads", "d1", true, true);
+    expect_p("select", "SELECT * FROM \"performance_schema\".threads", "d1", true, true);
+    expect_p("select", "SELECT performance_schema.* FROM d1.t performance_schema", "d1", true, true);
+    expect_p("select", "TABLE performance_schema.threads", "d1", true, true);
+    expect_p("show_fields", "SHOW COLUMNS FROM threads FROM performance_schema", "d1", true, true);
+    expect_p("show_fields", "SHOW COLUMNS FROM threads IN `performance_schema`", "d1", true, true);
+    expect_p("show_tables", "SHOW TABLES FROM performance_schema", "d1", true, true);
+    expect_p("show_table_status", "SHOW TABLE STATUS IN performance_schema", "d1", true, true);
+    expect_p("select", "SELECT performance_schema FROM d1.t", "d1", true, true);
+    expect_p("select", "SELECT * FROM performance_schema.global_status, performance_schema.threads", "d1", true, true);
+    expect_p("select", "SELECT @performance_schema, @@performance_schema", "d1", true, false);
+  }
+  {
+    // One tokenization per distinct reading: the flags matter only at a backslash and
+    // at a double quote.
+    const auto count = [](const char *q) { return read_statement(q, std::strlen(q)).tokens.size(); };
+    if (count("SELECT 'a', `b` FROM t") != 1 || count("SELECT \"a\"") != 2 ||
+        count("SELECT 'a\\'b'") != 2 || count("SELECT \"a\\\"b\"") != 4 || count("") != 1) {
+      std::printf("FAIL readings count\n");
+      ++failures;
+    }
+    // A reading skipped is a reading that equals one made: all four agree on such text.
+    for (const char *q : {"SELECT 'a', `b` FROM t", "SELECT \"a\"", "SELECT 'a\\'b'"}) {
+      const auto same = [&](bool e1, bool a1, bool e2, bool a2) {
+        const std::vector<Token> x = tokenize(q, std::strlen(q), e1, a1);
+        const std::vector<Token> y = tokenize(q, std::strlen(q), e2, a2);
+        if (x.size() != y.size()) return false;
+        for (size_t k = 0; k < x.size(); ++k)
+          if (x[k].kind != y[k].kind || x[k].text != y[k].text) return false;
+        return true;
+      };
+      const bool bs = std::strchr(q, '\\') != nullptr, dq = std::strchr(q, '"') != nullptr;
+      if ((!bs && (!same(true, false, false, false) || !same(true, true, false, true))) ||
+          (!dq && (!same(true, false, true, true) || !same(false, false, false, true)))) {
+        std::printf("FAIL skipped reading differs: %s\n", q);
+        ++failures;
+      }
+    }
+    // The size cap.
+    if (statement_too_long_to_scan(kMaxScannedStatementBytes) ||
+        !statement_too_long_to_scan(kMaxScannedStatementBytes + 1)) {
+      std::printf("FAIL statement size cap\n");
+      ++failures;
+    }
+    // Cost is linear in the text: 40,000 CTE names and references took 10 s in the
+    // scanner; a statement at the size cap, a token per byte, in all four readings.
+    std::string cte = "WITH ";
+    for (int k = 0; k < 40000; ++k) cte += (k ? ", c" : "c") + std::to_string(k) + " AS (SELECT 1)";
+    cte += " SELECT * FROM ";
+    for (int k = 0; k < 40000; ++k) cte += (k ? ", c" : "c") + std::to_string(k);
+    std::string cap = "SELECT \"\\\\\"";
+    while (cap.size() + 2 <= kMaxScannedStatementBytes) cap += ",1";
+    for (const std::string *q : {&cte, &cap}) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const Readings r = read_statement(q->data(), q->size(), 80411);
+      const bool denied = reads_pfs_history("select", q->data(), q->size(), r, "d1", true) ||
+                          uses_sys_schema("select", q->data(), q->size(), r, "d1", true) ||
+                          hides_table_reads("select", r) ||
+                          read_only_violation("select", q->data(), q->size(), r) != nullptr;
+      const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+      if (denied || ms > 2000) {
+        std::printf("FAIL scan cost: %zu bytes, %zu readings, %ld ms, denied=%d\n", q->size(),
+                    r.tokens.size(), ms, denied ? 1 : 0);
+        ++failures;
+      } else {
+        std::printf("ok scan cost: %zu bytes, %zu readings, %ld ms\n", q->size(), r.tokens.size(), ms);
+      }
     }
   }
 

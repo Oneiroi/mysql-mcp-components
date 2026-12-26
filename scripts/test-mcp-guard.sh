@@ -171,6 +171,26 @@ sql "GRANT SELECT ON performance_schema.* TO mcp@'%'" >/dev/null
 denied "mcp: Performance Schema statement history" "$(mcp "SELECT SQL_TEXT FROM performance_schema.events_statements_current")" "mcp.deny_system_schemas"
 denied "mcp: Performance Schema transaction history" "$(mcp "SELECT STATE FROM performance_schema.events_transactions_current")" "mcp.deny_system_schemas"
 denied "mcp: Performance Schema stage history" "$(mcp "SELECT EVENT_NAME FROM performance_schema.events_stages_current")" "mcp.deny_system_schemas"
+# While performance_schema is the current schema every statement is refused, but the USE
+# that leaves it: the rule recognises no table positions, aliases or CTE scopes. (The
+# denied cases below that start with USE performance_schema were written for a scanner
+# that did; they stay as statements the rule must refuse.)
+denied "mcp: any statement while performance_schema is the current schema" "$(mcp "USE performance_schema; SELECT 1")" "mcp.deny_system_schemas"
+denied "mcp: an allow-listed table, unqualified, while performance_schema is current" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM global_status")" "mcp.deny_system_schemas"
+denied "mcp: a CTE while performance_schema is current" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT n FROM c")" "mcp.deny_system_schemas"
+denied "mcp: SHOW of another schema while performance_schema is current" "$(mcp "USE performance_schema; SHOW TABLES FROM d1")" "mcp.deny_system_schemas"
+denied "mcp: PREPARE while performance_schema is current" "$(mcp "USE performance_schema; PREPARE s FROM 'SELECT 1'")" "mcp.deny_system_schemas"
+denied "mcp: WITH nested in a CTE body cannot pass a PFS table off as a CTE" "$(mcp "USE performance_schema; WITH a AS (WITH threads AS (SELECT 1) SELECT 1) SELECT PROCESSLIST_INFO FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: the same in a later CTE of the list" "$(mcp "USE performance_schema; WITH a AS (SELECT 1), b AS (WITH threads AS (SELECT 1) SELECT 1) SELECT PROCESSLIST_INFO FROM threads")" "mcp.deny_system_schemas"
+expect "mcp: USE leaves performance_schema again" "$(mcp "USE performance_schema; USE d1; SELECT 1")" "^1$"
+expect "mcp: connecting with performance_schema as the default schema, then USE" "$(docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch -D performance_schema -e "USE d1; SELECT 1" 2>&1 | grep -v "Using a password")" "^1$"
+expect "mcp: an allow-listed table by its qualified name" "$(mcp "USE d1; SELECT COUNT(*) > 0 FROM performance_schema.global_status g WHERE g.VARIABLE_NAME = 'Uptime'")" "^1$"
+expect "mcp: a WITH nested in a CTE body, elsewhere" "$(mcp "USE d1; WITH a AS (WITH b AS (SELECT 1 AS n) SELECT n FROM b) SELECT n FROM a")" "^1$"
+denied "mcp: SHOW COLUMNS with performance_schema as the schema operand" "$(mcp "USE d1; SHOW COLUMNS FROM threads FROM performance_schema")" "mcp.deny_system_schemas"
+denied "mcp: SHOW TABLES FROM performance_schema" "$(mcp "USE d1; SHOW TABLES FROM performance_schema")" "mcp.deny_system_schemas"
+# Statements above the scan's size cap (1 MiB) are refused while a text check is in effect.
+expect "mcp: a statement just under the size cap runs" "$( { printf 'SELECT 1 /*'; head -c 1048000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password")" "^1$"
+denied "mcp: a statement over the size cap is refused" "$( { printf 'SELECT 1 /*'; head -c 1100000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password" | cut -c1-300)" "mcp.read_only"
 denied "mcp: unqualified history after USE performance_schema" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM events_statements_current")" "mcp.deny_system_schemas"
 denied "mcp: ANSI-quoted Performance Schema history" "$(mcp "SET SESSION sql_mode='ANSI_QUOTES'; SELECT \"SQL_TEXT\" FROM \"performance_schema\".\"events_statements_current\"")" "mcp.deny_system_schemas"
 expect "mcp: Performance Schema status remains readable" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
@@ -184,12 +204,8 @@ expect "mcp: tool pack list_status (global_status) works" "$(mcp "CALL mysql_mcp
 expect "mcp: mcp_tool_calls stays readable" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.mcp_tool_calls")" "^1$"
 expect "mcp: a history-named alias is not a table reference" "$(mcp "SELECT 1 AS events_statements_x")" "^1$"
 # STRAIGHT_JOIN introduces a table reference too (manager review): an unqualified
-# non-allow-listed PFS table after it is denied; an allow-listed one still works.
+# non-allow-listed PFS table after it is denied.
 denied "mcp: unqualified PFS table after STRAIGHT_JOIN" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t STRAIGHT_JOIN threads")" "mcp.deny_system_schemas"
-expect "mcp: STRAIGHT_JOIN to an allow-listed PFS table works" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t STRAIGHT_JOIN global_status")" "^1$"
-# STRAIGHT_JOIN is also a select option right after SELECT: it must not arm a table factor
-# (pre-fix marked FROM or the select item as table_start under USE performance_schema).
-expect "mcp: STRAIGHT_JOIN select option over allow-listed global_status" "$(mcp "USE performance_schema; SELECT STRAIGHT_JOIN COUNT(*) >= 0 FROM global_status")" "^1$"
 
 # --- CodeRabbit round 2: statement-text scan on a live server (chunk 1 policy) ----------------
 # Parenthesized table factors are table references (live-verified on 8.4.11 via
@@ -198,28 +214,15 @@ denied "parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT S
 denied "doubly parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((events_statements_current))")" "mcp.deny_system_schemas"
 denied "parenthesized join over a PFS table" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (global_status JOIN events_statements_current ON 1 = 1)")" "mcp.deny_system_schemas"
 denied "table-list comma then parenthesized factor" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t g, (events_statements_current)")" "mcp.deny_system_schemas"
-expect "scalar paren over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT (events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^7$"
-expect "function argument over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT COUNT(events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^1$"
 # The alias carve-out is gone: a performance_schema-qualified name whose table part is
 # not allow-listed is denied fail closed whatever its position, so the schema-qualified
 # column spelling performance_schema.VARIABLE_NAME is refused even over a table alias
 # named performance_schema (live-valid SQL: the server resolves the column through the
-# alias and returns 1 without the guard). An ordinary alias still works.
+# alias and returns 1 without the guard).
 denied "mcp: alias-qualified performance_schema column denied fail-closed (AS)" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status AS performance_schema")" "mcp.deny_system_schemas"
-expect "mcp: AS alias over an allow-listed PFS table still works" "$(mcp "USE performance_schema; SELECT g.VARIABLE_NAME FROM global_status AS g WHERE g.VARIABLE_NAME='Uptime'")" "^Uptime$"
 denied "parenthesized qualified PFS table" "$(mcp "SELECT COUNT(*) FROM (performance_schema.events_statements_current)")" "mcp.deny_system_schemas"
-# F4: CTE names resolve in scope; every CTE body is still scanned for physical tables.
-expect "simple CTE under USE performance_schema" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT n FROM c")" "^1$"
-expect "CTE column list" "$(mcp "USE performance_schema; WITH c(a, b) AS (SELECT 1, 2) SELECT a FROM c")" "^1$"
-expect "multiple CTEs: a later body sees the earlier one" "$(mcp "USE performance_schema; WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b")" "^1$"
-expect "nested CTE shadows the outer name" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (WITH c AS (SELECT 2 AS n) SELECT n FROM c) d")" "^2$"
-expect "outer CTE visible inside a subquery" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (SELECT n FROM c) d")" "^1$"
-expect "recursive CTE" "$(mcp "USE performance_schema; WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 2) SELECT n FROM c" | tr '\n' ' ')" "^1 2 $"
-# Restricted-name CTEs with clean bodies are allowed (live-verified on 8.4.11): the
-# unqualified reference resolves to the CTE, so no physical PFS table is read. The
-# denied traps below are the body-self-reference and later-CTE-visibility cases.
-expect "restricted-name CTE with a clean body is allowed" "$(mcp "USE performance_schema; WITH events_statements_history_long AS (SELECT 1 AS n) SELECT n FROM events_statements_history_long")" "^1$"
-expect "recursive restricted-name CTE is allowed" "$(mcp "USE performance_schema; WITH RECURSIVE events_statements_history_long(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM events_statements_history_long WHERE n < 2) SELECT n FROM events_statements_history_long" | tr '\n' ' ')" "^1 2 $"
+# CTEs: a body that reads a physical PFS table, and the body-self-reference and
+# later-CTE-visibility traps (CTE scopes are no longer tracked; all are refused).
 denied "CTE body reads a physical PFS table" "$(mcp "USE performance_schema; WITH c AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM c")" "mcp.deny_system_schemas"
 # Live-verified traps (grammar-8.4.11.log): a non-recursive CTE's self-name in its own
 # body IS the physical table, and a later CTE does not shadow a physical table in an
@@ -242,33 +245,14 @@ denied "mcp: USE INDEX FOR ORDER BY hint over an unqualified PFS table (LC-2)" "
 denied "mcp: FORCE INDEX FOR GROUP BY hint over an unqualified PFS table (LC-2)" "$(mcp "USE performance_schema; SELECT * FROM d1.t FORCE INDEX FOR GROUP BY (d1_t_i_idx), events_statements_history_long")" "mcp.deny_system_schemas"
 # FOR JOIN scope (live-valid on 8.4.11): index list parens are not table factors, but a
 # following table-list comma still is. COUNT(*) avoids cross-table column ambiguity.
-expect "mcp: USE INDEX FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx)")" "^1$"
 denied "mcp: comma after FOR JOIN hint over an unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx), threads")" "mcp.deny_system_schemas"
 # Parenthesized table factor with FOR JOIN hint: index list is not a table factor, but a
 # comma after the hint's outer closing paren still starts a real table reference.
-expect "mcp: parenthesized FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx))")" "^1$"
 denied "mcp: comma after parenthesized FOR JOIN hint over unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx)), threads")" "mcp.deny_system_schemas"
-# Scalar DML-named functions REPLACE()/INSERT()/TRUNCATE() are expressions, not table factors
-# (identifier arg VARIABLE_NAME must not get table_start under USE performance_schema).
-expect "mcp: scalar REPLACE over global_status under USE performance_schema" "$(mcp "USE performance_schema; SELECT REPLACE(VARIABLE_NAME, 'Uptime', 'U') FROM global_status WHERE VARIABLE_NAME='Uptime'")" "^U$"
-expect "mcp: scalar INSERT and TRUNCATE functions over global_status" "$(mcp "USE performance_schema; SELECT CONCAT(INSERT('abcdef',2,3,'XY'), ':', TRUNCATE(123.456,2)) FROM global_status LIMIT 1")" "^aXYef:123.45$"
-# CodeRabbit follow-up: unquoted DUAL pseudo-table and SHOW database operands under PFS.
-expect "mcp: unquoted DUAL pseudo-table after USE performance_schema" "$(mcp "USE performance_schema; SELECT 1 FROM DUAL")" "^1$"
+# CodeRabbit follow-up: DUAL and SHOW forms under PFS.
 denied "mcp: DUAL FROM subquery still reads PFS table" "$(mcp "USE performance_schema; SELECT (SELECT COUNT(*) FROM threads) FROM DUAL")" "mcp.deny_system_schemas"
-expect "mcp: SHOW TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TABLES FROM d1")" "^t$"
-expect "mcp: SHOW FULL TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW FULL TABLES FROM d1")" "^t[[:space:]]"
-expect "mcp: SHOW TABLE STATUS FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TABLE STATUS FROM d1")" "^t[[:space:]]"
 denied "mcp: SHOW TABLES WHERE subquery after USE performance_schema still refused" "$(mcp "USE performance_schema; SHOW TABLES FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0")" "mcp.deny_system_schemas"
-# The other SHOW forms with a database operand (sql_yacc.yy opt_db). SHOW TRIGGERS lists
-# nothing without the TRIGGER privilege and SHOW OPEN TABLES may list nothing: no error is
-# the check. In SHOW COLUMNS / SHOW INDEX only the SECOND from_or_in is the database; the
-# first names a table and stays a table position (fail closed).
-expect "mcp: SHOW TRIGGERS FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TRIGGERS FROM d1; SELECT 'ran'")" "^ran$"
-expect "mcp: SHOW OPEN TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW OPEN TABLES FROM d1; SELECT 'ran'" | tail -1)" "^ran$"
-expect "mcp: SHOW EVENTS FROM db operand is not refused by the guard" "$(mcp "USE performance_schema; SHOW EVENTS FROM d1; SELECT 'ran'" | grep -c 'ERROR 1290')" "^0$"
-expect "mcp: SHOW COLUMNS IN tbl FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW COLUMNS IN t FROM d1")" "^i[[:space:]]"
-expect "mcp: SHOW INDEX IN tbl FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW INDEX IN t FROM d1")" "d1_t_i_idx"
-expect "mcp: SHOW EXTENDED FULL TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW EXTENDED FULL TABLES FROM d1" | head -1)" "^t[[:space:]]"
+# The other SHOW forms with a database operand (sql_yacc.yy opt_db).
 denied "mcp: SHOW COLUMNS FROM a restricted PFS table still refused" "$(mcp "USE performance_schema; SHOW COLUMNS FROM threads")" "mcp.deny_system_schemas"
 denied "mcp: first FROM of SHOW COLUMNS stays a table position before a db operand" "$(mcp "USE performance_schema; SHOW COLUMNS FROM threads FROM d1")" "mcp.deny_system_schemas"
 denied "mcp: SHOW TRIGGERS WHERE subquery after the db operand still refused" "$(mcp "USE performance_schema; SHOW TRIGGERS FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0")" "mcp.deny_system_schemas"
@@ -287,7 +271,7 @@ expect "mcp: tool pack routines (PREPARE/EXECUTE inside, any creation charset) s
 # @ [ \ ] ^ ` { | } ~ as letters, so even pure-ASCII text is not lexed as the scan reads it.
 # Every statement is refused but the SET NAMES utf8mb4 that recovers the session.
 denied "mcp: any statement is refused under swe7" "$(mcp "SET NAMES swe7; SELECT 1")" "mcp.read_only"
-denied "mcp: swe7 cannot make ~WHERE an alias to hide a PFS table" "$(mcp "USE performance_schema; SET NAMES swe7; SELECT COUNT(*) FROM global_status ~WHERE, threads")" "mcp.read_only"
+denied "mcp: swe7 cannot make ~WHERE an alias to hide a PFS table" "$(mcp "SET NAMES swe7; SELECT COUNT(*) FROM performance_schema.global_status ~WHERE, performance_schema.threads")" "mcp.read_only"
 expect "mcp: SET NAMES utf8mb4 recovers from swe7 on same connection" "$(mcp "SET NAMES swe7; SET NAMES utf8mb4; SELECT 1")" "^1$"
 # '@' ends a word on the server: SET@@global is SET GLOBAL, (SELECT@a:=... is a subquery.
 denied "mcp: SET@@global is SET GLOBAL" "$(mcp "SET@@global.max_connections=151")" "mcp.read_only"
@@ -298,7 +282,6 @@ expect "mcp: SET@var and SELECT@var still work" "$(mcp "SET@a=7; SELECT@a")" "^7
 # A reserved word used as a table alias and written before ".column" is an identifier on
 # the server: it must not end the table list for the scan.
 denied "mcp: reserved-word alias before a dot cannot hide a PFS table" "$(mcp 'USE performance_schema; SELECT COUNT(*) FROM (SELECT 1 a) AS `where` JOIN (SELECT 1 a) AS d ON where.a = d.a, threads')" "mcp.deny_system_schemas"
-expect "mcp: reserved-word alias before a dot still usable" "$(mcp 'USE performance_schema; SELECT where.a FROM (SELECT 7 a) AS `where`')" "^7$"
 # --- prepared statements and the charset guard ----------------------------------------------
 # A prepared statement is lexed with the charset in effect at PREPARE. SQL PREPARE s FROM @q
 # reaches the guard with original text and the session client charset, so under gbk the
@@ -360,10 +343,6 @@ denied "mcp: skipped version comment one-level nesting cannot leak alias body" "
 denied "mcp: version marker 6th digit without space must not skip executed PFS body" "$(mcp "SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
 # CTE names compare case-sensitively at lctn=0: `THREADS` CTE does not shadow physical threads.
 denied "mcp: CTE name case mismatch cannot hide physical PFS table (lctn=0)" "$(mcp 'USE performance_schema; WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads')" "mcp.deny_system_schemas"
-# Trailing ORDER BY / LIMIT on parenthesized query expressions: item/limit commas are
-# not table-list commas (pure constant derived selects read no table, no grant mask).
-expect "mcp: parenthesized query ORDER BY comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q")" "^1[[:space:]]2$"
-expect "mcp: parenthesized query LIMIT comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q")" "^1[[:space:]]2$"
 denied "mcp: word op DIV VALUES in ON cannot disarm table comma" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM performance_schema.global_status a JOIN performance_schema.global_status b ON 1 DIV VALUES(a.VARIABLE_VALUE) IS NULL, threads")" "mcp.deny_system_schemas"
 denied "mcp: read_only skips future comment before routing CALL" "$(mcp "/*!999999 CALL mysql_mcp.x */ CALL d1.nonexistent_outside_r7_xyz()")" "mcp.read_only"
 denied "mcp: nested executing /*! shares single close state" "$(mcp "SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
@@ -371,8 +350,6 @@ denied "mcp: control byte after -- starts line comment" "$(mcp $'SELECT 1 FROM -
 # MariaDB /*M! ... */ is an ordinary comment on MySQL: a fake alias/WHERE inside its body
 # must not unlock a following qualified PFS reference (mcp has SELECT on PFS and d1).
 denied "mcp: MariaDB comment fake alias cannot bypass PFS scan" "$(mcp "USE d1; SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
-# TRUNCATE is nonreserved (ident_keyword): a select-list alias named truncate is not DML.
-expect "mcp: TRUNCATE keyword as column alias allowed" "$(mcp "USE performance_schema; SELECT 1 AS truncate, 2")" "^1[[:space:]]2$"
 # LC-5/LC-6: an ODBC { OJ ... } escape and dotted reserved-word column names are seen
 # through; the PFS table beside them is still a table reference.
 denied "mcp: ODBC { OJ ... } escape over a qualified PFS table (LC-5)" "$(mcp "SELECT COUNT(*) FROM { OJ performance_schema.events_statements_history_long }")" "mcp.deny_system_schemas"
@@ -384,20 +361,15 @@ denied "mcp: dotted reserved-word name over a qualified PFS table (LC-6)" "$(mcp
 denied "mcp: UNION inside a parenthesized table factor (LC-7)" "$(mcp "SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM performance_schema.threads LIMIT 1) u")" "mcp.deny_system_schemas"
 denied "mcp: UNION inside an IN subquery (LC-7)" "$(mcp "SELECT COUNT(*) FROM (SELECT 1 AS x) q WHERE x IN ((SELECT 1) UNION SELECT THREAD_ID FROM performance_schema.threads)")" "mcp.deny_system_schemas"
 denied "mcp: unqualified UNION inside a parenthesized table factor (LC-7)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM threads LIMIT 1) u")" "mcp.deny_system_schemas"
-# Positive controls: an ordinary implicit alias and the version-skipped comment still
-# allow what they must; the implicit-alias column spelling is denied fail closed too.
+# The implicit-alias column spelling is denied fail closed too; positive control: the
+# version-skipped comment over an allow-listed table.
 denied "mcp: implicit-alias performance_schema column denied fail-closed" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status performance_schema")" "mcp.deny_system_schemas"
-expect "mcp: implicit alias over an allow-listed PFS table still works" "$(mcp "USE performance_schema; SELECT g.VARIABLE_NAME FROM global_status g WHERE g.VARIABLE_NAME='Uptime'")" "^Uptime$"
 expect "mcp: version-skipped comment over an allow-listed PFS table" "$(mcp "SELECT COUNT(*) >= 0 FROM /*!999999 x WHERE */ performance_schema.global_status")" "^1$"
-# User variables after INTO or FROM are variables, not PFS table references.
-expect "mcp: user variable after INTO allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT 1 INTO @n; SELECT @n")" "^1$"
-expect "mcp: user variable in PREPARE source allowed under USE performance_schema" "$(mcp "USE performance_schema; SET @sql = 'SELECT 1'; PREPARE s FROM @sql; EXECUTE s; DEALLOCATE PREPARE s")" "^1$"
 # Cross-schema PREPARE/EXECUTE: a prepared read of a restricted PFS table is refused even
-# when it runs after USE d1 (error 1290 under the guard, live-verified on 8.4.11), while a
-# prepared constant read runs free. mcp holds SELECT ON performance_schema.* here, so a
-# guard failure would return a real row rather than error 1142 and fail the check loudly.
+# when it runs after USE d1: the PREPARE itself is refused inside performance_schema.
+# mcp holds SELECT ON performance_schema.* here, so a guard failure would return a real
+# row rather than error 1142 and fail the check loudly.
 denied "mcp: cross-schema PREPARE of a restricted PFS read denied" "$(mcp "USE performance_schema; PREPARE s_pfs_x FROM 'SELECT SQL_TEXT FROM events_statements_history LIMIT 1'; USE d1; EXECUTE s_pfs_x;")" "mcp.deny_system_schemas"
-expect "mcp: cross-schema PREPARE of a constant read allowed" "$(mcp "USE performance_schema; PREPARE s_pfs_pos FROM 'SELECT 1 AS n'; USE d1; EXECUTE s_pfs_pos;")" "^1$"
 
 # --- other accounts are not affected ---------------------------------------------------------
 expect "app (no MCP_USER) may write" "$(as app apppass1 "INSERT INTO d1.t VALUES (7); DELETE FROM d1.t WHERE i = 7; SELECT 'ok'")" "^ok$"

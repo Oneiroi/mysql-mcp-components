@@ -1187,7 +1187,10 @@ std::chrono::steady_clock::time_point log_window_start;
 int log_window_count = 0;
 long long log_suppressed = 0;
 
-void log_denial(const char *option, unsigned long long connection_id, std::string_view what) {
+// reason: why, when the option's name does not say it (a charset or size refusal is
+// reported under the first text check in effect); nullptr otherwise.
+void log_denial(const char *option, unsigned long long connection_id, std::string_view what,
+                const char *reason = nullptr) {
   if (!opt_log_denials || log_bi == nullptr) return;
   long long suppressed = 0;
   {
@@ -1220,14 +1223,15 @@ void log_denial(const char *option, unsigned long long connection_id, std::strin
       .errcode(kErLogPrintfMsg)
       .subsys("mcp_guard")
       .component("component: mcp_guard")
-      .message("mcp_guard: refused by %s: MCP connection %llu: %s", option, connection_id,
-               shown.c_str());
+      .message("mcp_guard: refused by %s%s%s%s: MCP connection %llu: %s", option,
+               reason != nullptr ? " (" : "", reason != nullptr ? reason : "",
+               reason != nullptr ? ")" : "", connection_id, shown.c_str());
 }
 
 bool deny(const char *option, std::atomic<long long> &counter, unsigned long long connection_id,
-          std::string_view what, SessionState *state = nullptr) {
+          std::string_view what, SessionState *state = nullptr, const char *reason = nullptr) {
   ++counter;
-  log_denial(option, connection_id, what);
+  log_denial(option, connection_id, what, reason);
   audit_denial(option, connection_id, state, mcp_guard::redact_for_log(what.data(), what.size()));
   if (state != nullptr && state->in_call_statement)
     call_log.update(state->call_seq, [](CallRecord &r) { ++r.denied; });
@@ -1524,8 +1528,8 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   }
   const std::string_view text(query, len);
   // A statement refused at its start raises no STATUS_END event: end it here.
-  const auto refuse = [&](const char *option) {
-    const bool r = deny(option, statements_denied, data->connection_id, text, state);
+  const auto refuse = [&](const char *option, const char *reason = nullptr) {
+    const bool r = deny(option, statements_denied, data->connection_id, text, state, reason);
     if (top_level_event) {
       track_statement_end(state, 1);
       if (state->nesting > 0) --state->nesting;  // no STATUS_END follows a refusal
@@ -1557,7 +1561,11 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     if (mcp_guard::prepared_text_scan_unsafe(state->had_non_utf8_charset, query, len,
                                              state->had_unmeasured_charset) &&
         (prepared_text || runs_under_stmt_execute(thd)))
-      return refuse(scan_option);
+      return refuse(scan_option,
+                    "prepared text with non-ASCII bytes in a session that ran statements "
+                    "under another character set than utf8mb4; a stored routine runs "
+                    "under the character set it was created with, so re-create it, or "
+                    "re-import mysql_mcp.sql for the tool pack, under utf8mb4");
     if (!charset_known) return refuse(scan_option);
     // MCP clients talk utf8mb4 only: a statement the client sends under any other
     // charset is refused, but for SET NAMES utf8mb4 (mcp_guard::client_charset_refused).
@@ -1568,34 +1576,44 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     // ASCII text under whatever the server's default client charset is.
     if (top_level_event && !prepared_text && !tls_watchdog_internal &&
         mcp_guard::client_charset_refused(client_charset, query, len))
-      return refuse(scan_option);
+      return refuse(scan_option, "the client character set is not utf8mb4");
     if (mcp_guard::charset_text_scan_unsafe(client_charset, query, len))
-      return refuse(scan_option);
+      return refuse(scan_option,
+                    "non-ASCII text in a statement that runs under another character set "
+                    "than utf8mb4");
+    // The scans below cost time and memory in proportion to the text, in this callback,
+    // where neither the watchdog nor KILL QUERY reaches.
+    if (mcp_guard::statement_too_long_to_scan(len))
+      return refuse(scan_option, "statement longer than 1 MiB");
   }
+  // One set of readings (quoting modes) of the text for all the checks below.
+  const mcp_guard::Readings readings =
+      scan_option != nullptr ? mcp_guard::read_statement(query, len, running_version_id)
+                             : mcp_guard::Readings{};
   if (opt_read_only) {
-    const char *why = mcp_guard::read_only_violation(cmd, query, len, running_version_id,
-                                                     client_charset);
+    const char *why = mcp_guard::read_only_violation(cmd, query, len, readings, client_charset);
     if (why != nullptr) return refuse(why);
   }
   if (opt_deny_system_schemas) {
     std::string schema;
     const bool schema_known = session_schema(thd, &schema);
-    if (mcp_guard::reads_pfs_history(query, len, schema, schema_known, running_version_id,
-                                     case_insensitive_names))
+    // Performance Schema raises no table access event either: refused while it is the
+    // current schema, and by name outside the allow-list.
+    if (mcp_guard::reads_pfs_history(cmd, query, len, readings, schema, schema_known))
       return refuse("mcp.deny_system_schemas");
     // sys: views and routines over Performance Schema, which raise no table access event.
-    if (mcp_guard::uses_sys_schema(cmd, query, len, schema, schema_known, running_version_id))
+    if (mcp_guard::uses_sys_schema(cmd, query, len, readings, schema, schema_known))
       return refuse("mcp.deny_system_schemas");
   }
   // Table reads the schema rules cannot see (no table access event): refused while a rule
   // is in effect.
   if (opt_deny_system_schemas || current_allowed_schemas()->restrict) {
-    if (mcp_guard::hides_table_reads(cmd, query, len, running_version_id))
+    if (mcp_guard::hides_table_reads(cmd, readings))
       return refuse(current_allowed_schemas()->restrict ? "mcp.allowed_schemas"
                                                         : "mcp.deny_system_schemas");
   }
-  const char *why = mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms,
-                                                    running_version_id);
+  const char *why =
+      mcp_guard::time_limit_violation(cmd, query, len, opt_max_execution_time_ms, readings);
   if (why != nullptr) return refuse(why);
   if (top_level_event && state->nesting == 1 && state->watch_ticket == 0)
     // The outermost statement's deadline governs, and only the outermost statement
