@@ -187,11 +187,68 @@ int main() {
       {"select", "SELECT /*+ SET_VAR(max_execution_time=5.5) */ 1", true},
       {"select", "SELECT /*+ MAX_EXECUTION_TIME(900) BKA(t) */ * FROM t", false},
       {"set_option", "SET max_execution_time = 1G", true},
+      // The server resolves a variable name under utf8mb3_general_ci: max_\xc3\xa9xecution_time
+      // (e acute) IS max_execution_time, in SET and in SET_VAR. Any assigned name with a
+      // byte >= 0x80 is refused under a floor, whatever the value.
+      {"set_option", "SET SESSION max_\xc3\xa9xecution_time = 0", true},
+      {"set_option", "SET SESSION max_\xc3\xa9xecution_time = 5", true},
+      {"set_option", "SET max_\xc3\x89xecution_time = 5", true},  // E acute
+      {"set_option", "SET MAX_EXECUTION_TIM\xc3\x8b := 5", true},
+      {"set_option", "SET `max_\xc3\xa9xecution_time` = 5", true},
+      {"set_option", "SET \"max_\xc3\xa9xecution_time\" = 5", true},  // ANSI_QUOTES reading
+      {"set_option", "SET @@max_\xc3\xa9xecution_time = 5", true},
+      {"set_option", "SET @@session.max_\xc3\xa9xecution_time = 5", true},
+      {"set_option", "SET @@`max_\xc3\xa9xecution_time` = 5", true},
+      {"set_option", "SET @@session.`max_\xc3\xa9xecution_time` = 5", true},
+      {"set_option", "SET @@local.\"max_\xc3\xa9xecution_time\" = 5", true},
+      {"set_option", "SET sql_mode = '', max_\xc3\xa9xecution_time = 5", true},
+      {"set_option", "SET @a = 1, @@session.max_\xc3\xa9xecution_time := 5, @b = 2", true},
+      {"set_option", "SET@@max_\xc3\xa9xecution_time=5", true},
+      // The collation pads with spaces: `max_execution_time ` is the variable too (and
+      // with a trailing U+00A0, which has high bytes).
+      {"set_option", "SET `max_execution_time ` = 0", true},
+      {"set_option", "SET @@session.`max_execution_time   ` = 5000", true},
+      {"set_option", "SET \"max_execution_time \" = 0", true},
+      {"set_option", "SET `max_execution_time ` = 500", false},
+      {"set_option", "SET `max_execution_time\xc2\xa0` = 500", true},
+      // Values, strings and quoted user variables may hold such bytes.
+      {"set_option", "SET @a = '\xc3\xa9'", false},
+      {"set_option", "SET @a = \"\xc3\xa9\"", false},
+      {"set_option", "SET @`\xc3\xa9` = 1", false},
+      {"set_option", "SET @a = '\xc3\xa9', max_execution_time = 500", false},
+      {"set_option", "SET NAMES utf8mb4", false},
+      // Over-blocking that fails closed: an unquoted user variable with such a byte.
+      {"set_option", "SET @\xc3\xa9 = 1", true},
+      {"select", "SELECT /*+ SET_VAR(max_\xc3\xa9xecution_time=5) */ 1", true},
+      {"select", "SELECT /*+ set_var( MAX_\xc3\x89XECUTION_TIME = 5 ) */ 1", true},
+      {"select", "SELECT /*+ SET_VAR(`max_\xc3\xa9xecution_time`=5) */ 1", true},
+      {"select", "SELECT /*+ SET_VAR(sort_buffer_size=262144) SET_VAR(max_\xc3\xa9xecution_time=5) */ 1", true},
+      {"select", "SELECT /*+ SET_VAR(max_\xc3\xa9xecution_time", true},  // unclosed
+      {"do", "DO /*+ SET_VAR(max_\xc3\xa9xecution_time=5) */ SLEEP(9)", true},
+      {"select", "SELECT /*+ SET_VAR(sql_mode='\xc3\xa9') */ 1", false},
+      {"select", "SELECT /*+ SET_VAR(sql_mode='\xc3\xa9') SET_VAR(max_execution_time=500) */ 1", false},
+      {"select", "SELECT /*+ BKA(t\xc3\xa9) */ * FROM t\xc3\xa9", false},
+      {"select", "SELECT '\xc3\xa9', c\xc3\xa9 = 1 FROM t", false},
   };
   for (const TimeCase &c : time_cases) {
     const char *why = time_limit_violation(c.cmd, c.sql, std::strlen(c.sql), 1000);
     if ((why != nullptr) != c.denied) {
       std::printf("FAIL time limit %-60s want %s\n", c.sql, c.denied ? "deny" : "allow");
+      ++failures;
+    }
+  }
+  {
+    // The two statements of the finding, as it called the check (server version 26.10.0).
+    const char *hint = "SELECT /*+ SET_VAR(max_\xc3\xa9xecution_time=5) */ SLEEP(9)";
+    const char *set = "SET SESSION max_\xc3\xa9xecution_time = 0";
+    if (time_limit_violation("select", hint, std::strlen(hint), 1000, 261000) == nullptr ||
+        time_limit_violation("set_option", set, std::strlen(set), 1000, 261000) == nullptr) {
+      std::printf("FAIL time limit: accented variable name\n");
+      ++failures;
+    }
+    // No floor, no check.
+    if (time_limit_violation("set_option", set, std::strlen(set), 0, 261000) != nullptr) {
+      std::printf("FAIL time limit floor 0 must not check an accented name\n");
       ++failures;
     }
   }
@@ -249,13 +306,13 @@ int main() {
   // Tokenizer details.
   {
     const char *q = "SELECT 'it''s' , \"a\\\"b\" FROM `we``ird`";
-    std::vector<Token> t = tokenize(q, std::strlen(q));
+    Tokens t = tokenize(q, std::strlen(q));
     if (t.size() != 4 || t[3].kind != Token::kQuotedIdent || t[3].text != "we`ird") {
       std::printf("FAIL tokenize quoting (%zu tokens)\n", t.size());
       ++failures;
     }
     const char *ansi = "SELECT \"we\"\"ird\" FROM t";
-    std::vector<Token> a = tokenize(ansi, std::strlen(ansi), true, true);
+    Tokens a = tokenize(ansi, std::strlen(ansi), true, true);
     if (a.size() != 4 || a[1].kind != Token::kQuotedIdent || a[1].text != "we\"ird") {
       std::printf("FAIL tokenize ANSI quoting (%zu tokens)\n", a.size());
       ++failures;
@@ -1045,7 +1102,7 @@ int main() {
   // F5 exact server-verified 2-level nesting close position (live 8.4.11 result 5 = 1+4):
   {
     const char *q = "SELECT 1 /*!999999 /* /* */ ignored */ + 4";
-    std::vector<Token> tk = tokenize(q, std::strlen(q), true, false, 80411);
+    Tokens tk = tokenize(q, std::strlen(q), true, false, 80411);
     const char *want_t[] = {"SELECT", "1", "+", "4"};
     bool ok_tok = tk.size() == 4;
     for (size_t k = 0; ok_tok && k < 4; ++k)
@@ -1079,13 +1136,13 @@ int main() {
 
   {
     const char *q = "SELECT /*!42*/";
-    std::vector<Token> tk = tokenize(q, std::strlen(q), true, false, 80411);
+    Tokens tk = tokenize(q, std::strlen(q), true, false, 80411);
     if (tk.size() != 2 || tk[0].text != "SELECT" || tk[1].text != "42") {
       std::printf("FAIL <5 digit /*! body start produced %zu tokens\n", tk.size());
       ++failures;
     }
     const char *q2 = "SELECT /*!800001, x */";
-    std::vector<Token> tk2 = tokenize(q2, std::strlen(q2), true, false, 80411);
+    Tokens tk2 = tokenize(q2, std::strlen(q2), true, false, 80411);
     if (tk2.size() != 4 || tk2[1].text != "1" || tk2[2].text != "," || tk2[3].text != "X") {
       std::printf("FAIL 6th digit body token boundary produced %zu tokens\n", tk2.size());
       ++failures;
@@ -1226,7 +1283,7 @@ int main() {
     // Direct token boundary checks (exact server pointer expectations):
     // 1) Single-state close at FIRST unskipped */ of nested executing /*!:
     const char *q1 = "SELECT 1 /*!80000 /*!80000 UNION SELECT 2 */";
-    std::vector<Token> t1 = tokenize(q1, std::strlen(q1), true, false, 80411);
+    Tokens t1 = tokenize(q1, std::strlen(q1), true, false, 80411);
     const char *w1[] = {"SELECT", "1", "UNION", "SELECT", "2"};
     bool ok1 = t1.size() == 5;
     for (size_t k = 0; ok1 && k < 5; ++k) if (t1[k].text != w1[k]) ok1 = false;
@@ -1234,7 +1291,7 @@ int main() {
 
     // 2) Inner skipped /*!999999 consumes inner */ and outer stays open until outer */:
     const char *q2 = "SELECT 1 /*!80000 + 0 /*!999999 + 999 */ + 4 */";
-    std::vector<Token> t2 = tokenize(q2, std::strlen(q2), true, false, 80411);
+    Tokens t2 = tokenize(q2, std::strlen(q2), true, false, 80411);
     const char *w2[] = {"SELECT", "1", "+", "0", "+", "4"};
     bool ok2 = t2.size() == 6;
     for (size_t k = 0; ok2 && k < 6; ++k) if (t2[k].text != w2[k]) ok2 = false;
@@ -1242,7 +1299,7 @@ int main() {
 
     // 3) Two closers after nested executing: first closes, second becomes literal punct * and /:
     const char *q3 = "SELECT 1 /*!80000 /*!80000 */ + 2 */";
-    std::vector<Token> t3 = tokenize(q3, std::strlen(q3), true, false, 80411);
+    Tokens t3 = tokenize(q3, std::strlen(q3), true, false, 80411);
     bool found_close_punct = false;
     for (size_t k = 0; k + 1 < t3.size(); ++k)
       if (t3[k].kind == Token::kPunct && t3[k].text == "*" && t3[k + 1].kind == Token::kPunct && t3[k + 1].text == "/")
@@ -1799,7 +1856,7 @@ int main() {
         std::printf("FAIL latin1 <A0> case %zu: expected exactly one 0xA0 byte, got %zu\n", ci, a0);
         ++failures;
       }
-      const std::vector<Token> toks = tokenize(q.data(), q.size(), true, false, 80411);
+      const Tokens toks = tokenize(q.data(), q.size(), true, false, 80411);
       bool found_glued = false;
       for (const auto &tk : toks)
         if (tk.kind == Token::kWord && tk.text == expected_glued[ci]) found_glued = true;
@@ -1890,7 +1947,7 @@ int main() {
   {
     // One tokenization per distinct reading: the flags matter only at a backslash and
     // at a double quote.
-    const auto count = [](const char *q) { return read_statement(q, std::strlen(q)).tokens.size(); };
+    const auto count = [](const char *q) { return read_statement(q, std::strlen(q)).facts.size(); };
     if (count("SELECT 'a', `b` FROM t") != 1 || count("SELECT \"a\"") != 2 ||
         count("SELECT 'a\\'b'") != 2 || count("SELECT \"a\\\"b\"") != 4 || count("") != 1) {
       std::printf("FAIL readings count\n");
@@ -1899,8 +1956,8 @@ int main() {
     // A reading skipped is a reading that equals one made: all four agree on such text.
     for (const char *q : {"SELECT 'a', `b` FROM t", "SELECT \"a\"", "SELECT 'a\\'b'"}) {
       const auto same = [&](bool e1, bool a1, bool e2, bool a2) {
-        const std::vector<Token> x = tokenize(q, std::strlen(q), e1, a1);
-        const std::vector<Token> y = tokenize(q, std::strlen(q), e2, a2);
+        const Tokens x = tokenize(q, std::strlen(q), e1, a1);
+        const Tokens y = tokenize(q, std::strlen(q), e2, a2);
         if (x.size() != y.size()) return false;
         for (size_t k = 0; k < x.size(); ++k)
           if (x[k].kind != y[k].kind || x[k].text != y[k].text) return false;
@@ -1941,10 +1998,10 @@ int main() {
       // return of that, not a slow machine.
       if (denied || ms > 15000) {
         std::printf("FAIL scan cost: %zu bytes, %zu readings, %ld ms, denied=%d\n", q->size(),
-                    r.tokens.size(), ms, denied ? 1 : 0);
+                    r.facts.size(), ms, denied ? 1 : 0);
         ++failures;
       } else {
-        std::printf("ok scan cost: %zu bytes, %zu readings, %ld ms\n", q->size(), r.tokens.size(), ms);
+        std::printf("ok scan cost: %zu bytes, %zu readings, %ld ms\n", q->size(), r.facts.size(), ms);
       }
     }
   }

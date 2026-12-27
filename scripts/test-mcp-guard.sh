@@ -41,6 +41,7 @@ cleanup() {
 	sql "SET GLOBAL mcp.read_only = ON" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
 		for ac in "${CNAME_LCTN%-lctn}" "$CNAME_LCTN"; do
@@ -567,6 +568,15 @@ denied "mcp: SET \`max_execution_time\` = 0 (quoted name)" "$(mcp 'SET `max_exec
 denied "mcp: SET @@session.\`max_execution_time\` = 0" "$(mcp 'SET @@session.`max_execution_time` = 0')" "mcp.max_execution_time_ms"
 denied "mcp: SET @@\`max_execution_time\` = 0" "$(mcp 'SET @@`max_execution_time` = 0')" "mcp.max_execution_time_ms"
 expect "mcp: quoted name, lowering is allowed" "$(mcp 'SET `max_execution_time` = 500; SELECT @@max_execution_time')" "^500$"
+# The server resolves a system variable's name under utf8mb3_general_ci, not by its bytes:
+# max_éxecution_time is max_execution_time (so is the name with trailing spaces, in
+# quotes). The guard does not reimplement the collation: under a floor it refuses the
+# assignment of any name with a non-ASCII byte. The last two show what stays allowed, and
+# that the server does resolve the name (without the floor the SET takes effect).
+denied "mcp: SET max_éxecution_time = 0 (accented name, same variable)" "$(mcp "SET SESSION max_éxecution_time = 0")" "mcp.max_execution_time_ms"
+denied "mcp: SET sql_mode = '', @@session.\`max_éxecution_time\` = 5 (quoted, second assignment)" "$(mcp "SET sql_mode = '', @@session.\`max_éxecution_time\` = 5")" "mcp.max_execution_time_ms"
+denied "mcp: SET \`max_execution_time \` = 0 (trailing space, same variable)" "$(mcp 'SET `max_execution_time ` = 0')" "mcp.max_execution_time_ms"
+expect "mcp: non-ASCII values and quoted user variables are not refused by the floor" "$(mcp "SET @a = 'é', @\`é\` = 2; SELECT CONCAT(@a, @\`é\`)")" "^é2$"
 # The charset guard protects every text check, not only mcp.read_only and
 # mcp.deny_system_schemas: with both off, latin1's 0xA0 (whitespace to the server, a word
 # character to the scan) must not hide the assignment from the time floor. The statement
@@ -580,6 +590,8 @@ expect "mcp: SET NAMES utf8mb4 recovers from latin1 with only the floor on" "$(m
 sql "SET GLOBAL mcp.read_only = $tf_ro; SET GLOBAL mcp.deny_system_schemas = $tf_ds" >/dev/null
 denied "mcp: MAX_EXECUTION_TIME(0) hint" "$(mcp "SELECT /*+ MAX_EXECUTION_TIME(0) */ COUNT(*) FROM d1.t")" "mcp.max_execution_time_ms"
 denied "mcp: SET_VAR(max_execution_time=0) hint" "$(mcp "SELECT /*+ SET_VAR(max_execution_time=0) */ COUNT(*) FROM d1.t")" "mcp.max_execution_time_ms"
+denied "mcp: SET_VAR(max_éxecution_time=5000) hint (accented name, same variable)" "$(mcp "SELECT /*+ SET_VAR(max_éxecution_time=5000) */ COUNT(*) FROM d1.t")" "mcp.max_execution_time_ms"
+expect "mcp: a non-ASCII value in a SET_VAR hint is not refused by the floor" "$(mcp "SELECT /*+ SET_VAR(sort_buffer_size=262144) */ 'é'")" "^é$"
 start=$(date +%s)
 slept=$(mcp "SELECT SLEEP(5) FROM d1.t")
 took=$(($(date +%s) - start))
@@ -869,6 +881,44 @@ if has_test_hook test_kill_identity_mismatch; then
 else
 	skip "kill-identity mismatch (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_identity_mismatch does not exist"
 fi
+# --- a kill that is blocked: statement end, UNINSTALL (test-only hook) ---------------------------
+# A watchdog kill is a session of its own and can be blocked for a long time before it
+# has one: an UNINSTALL COMPONENT holds the component registry locked through the deinit
+# of the component it unloads, and component_mcp's deinit waits for its running tool
+# call. mcp.test_kill_delay_ms (guard test builds only) makes every kill wait that long
+# before it connects. With a 6 s delay:
+#  - N = DO SLEEP(2) passes the 1 s floor, so its kill starts at 1 s and is blocked until
+#    7 s. N ends by itself at 2 s: its end must not wait for the kill (it waited until the
+#    kill returned, and with the registry lock in the way that was a server hang).
+#  - N+1 = DO SLEEP(6), same session, runs from 2 s to 8 s under a floor raised to 20 s
+#    meanwhile. N's kill gets to send its KILL at 7 s: it must not, N has ended. KILL
+#    QUERY names the connection, so it would interrupt N+1.
+# So the two statements take 8 s: 13 s if N's end waits, 7 s if N+1 is killed.
+if has_test_hook test_kill_delay_ms; then
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_kill_delay_ms = 6000" >/dev/null
+	blk_out=$(mktemp)
+	blk_t0=$(date +%s%N)
+	mcp "DO SLEEP(2); DO SLEEP(6); SELECT 'both done'" >"$blk_out" 2>&1 &
+	blk=$!
+	wait_blk() { local i; for i in $(seq 1 50); do [ "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER = 'mcp' AND INFO LIKE 'DO SLEEP($1)%'")" -ge 1 ] 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+	wait_blk 2 || bad "blocked kill: background session reached DO SLEEP(2)" "not seen in 5 s"
+	sql "SET GLOBAL mcp.max_execution_time_ms = 20000" >/dev/null
+	wait "$blk"
+	blk_ms=$((($(date +%s%N) - blk_t0) / 1000000))
+	if [ "$blk_ms" -ge 7800 ] && [ "$blk_ms" -le 11000 ] && [ "$(cat "$blk_out")" = "both done" ]; then
+		ok "blocked kill: the statement's end does not wait for it, and it does not kill the next statement (${blk_ms} ms)"
+	else
+		bad "blocked kill: the statement's end does not wait for it, and it does not kill the next statement" "took ${blk_ms} ms (want about 8000), output '$(tr '\n' ' ' <"$blk_out")'"
+	fi
+	rm -f "$blk_out"
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null
+	sleep 1   # (the blocked kill returned at 7 s, before the two statements were done)
+	start=$(date +%s); blk_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+	if [ "$took" -le 3 ]; then ok "blocked kill: the watchdog kills again afterwards (${took}s)"; else bad "blocked kill: the watchdog kills again afterwards" "took ${took}s out='$blk_killed'"; fi
+else
+	skip "blocked kill (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_delay_ms does not exist"
+fi
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
 # A session already connected gets a new limit at its next statement.
@@ -997,7 +1047,29 @@ expect "SET PERSIST mcp.* needs MCP_ADMIN (SYSTEM_VARIABLES_ADMIN is not enough)
 sql "RESET PERSIST mcp.allowed_schemas; SET GLOBAL mcp.allowed_schemas = ''" >/dev/null
 
 # --- uninstall ---------------------------------------------------------------------------------
+# With the test hook, the uninstall happens while a watchdog kill is blocked (as it is on
+# 8.4 by the uninstall itself, which holds the component registry locked): DO SLEEP(1.5)
+# passes the 1 s floor, its kill starts at 1 s and stays blocked for 8 s, and the session
+# is gone when the UNINSTALL comes. The uninstall waits 2 s for the kill, then leaves
+# the watchdog thread behind and goes through; it must not fail (a component whose
+# unload failed is no longer shown any statement by the server, while its variables say
+# it is on). Everything below then runs after it, the reinstall in the library the
+# thread kept mapped, and the thread finishes its kill session somewhere in between.
+un_blocked=0
+if has_test_hook test_kill_delay_ms; then
+	un_blocked=1
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_kill_delay_ms = 8000" >/dev/null
+	mcp "DO SLEEP(1.5)" >/dev/null 2>&1
+fi
+un_t0=$(date +%s%N)
 expect "UNINSTALL COMPONENT" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+un_ms=$((($(date +%s%N) - un_t0) / 1000000))
+if [ "$un_blocked" = 1 ]; then
+	if [ "$un_ms" -ge 1500 ] && [ "$un_ms" -le 6000 ]; then ok "UNINSTALL COMPONENT with a blocked kill in flight waits 2 s for it and goes through (${un_ms} ms)"; else bad "UNINSTALL COMPONENT with a blocked kill in flight waits 2 s for it and goes through" "took ${un_ms} ms"; fi
+	expect "the watchdog thread left behind is logged" "$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog: a kill session did not return in time at uninstall or shutdown')" "^1$"
+else
+	skip "uninstall with a blocked kill (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_delay_ms does not exist"
+fi
 expect "MCP_ADMIN unknown after uninstall" "$(sql "GRANT MCP_ADMIN ON *.* TO app@'%'")" "ERROR"
 expect "mcp.* variables gone after uninstall" "$(sql "SHOW VARIABLES LIKE 'mcp.%'")" "^$"
 expect "performance_schema.mcp_tool_calls gone after uninstall" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "ERROR 1146"
@@ -1019,6 +1091,16 @@ exec 3>&-
 wait "$early"
 denied "a session connected before INSTALL is guarded at its first statement after it" "$(grep -v "Using a password" "$early_dir/out")" "mcp.read_only"
 rm -rf "$early_dir"
+if [ "$un_blocked" = 1 ]; then
+	# The reinstalled guard has a watchdog thread of its own, whatever the one left behind
+	# is doing (it wakes about now, finds its kill refused and ends).
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+	start=$(date +%s); un_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+	if [ "$took" -le 3 ]; then ok "reinstalled after that uninstall: the watchdog kills (${took}s)"; else bad "reinstalled after that uninstall: the watchdog kills" "took ${took}s out='$un_killed'"; fi
+	sleep 6   # the thread left behind has finished by now: the server must still be there
+	expect "reinstalled after that uninstall: the server is up and the guard enforces" "$(mcp "CREATE TABLE d1.un (a INT)")" "ERROR 1290 .*mcp.read_only"
+	sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+fi
 
 # --- lower_case_table_names = 1: allowed_schemas compares case-insensitively ---------------------
 docker run -d --name "$CNAME_LCTN" -e MYSQL_ROOT_PASSWORD=testpass "mysql:$TAG" --lower-case-table-names=1 >/dev/null

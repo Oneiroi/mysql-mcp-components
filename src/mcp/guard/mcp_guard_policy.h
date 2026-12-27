@@ -40,9 +40,62 @@
 namespace mcp_guard {
 
 struct Token {
-  enum Kind { kWord, kQuotedIdent, kPunct };
+  enum Kind : unsigned char { kWord, kQuotedIdent, kPunct };
   Kind kind;
-  std::string text;  // words upper-cased; quoted identifiers as written, unquoted
+  std::string_view text;  // words upper-cased; quoted identifiers as written, unquoted
+};
+
+// The tokens of one reading of a statement. A statement at the size cap can be a token
+// per byte, in each of four readings, so what a token costs is what a scan costs: with a
+// std::string in every token that was 40 bytes a token and about 190 MB for one
+// statement. Here a token is 12 bytes, a position and a length in one text buffer the
+// list owns (the upper-cased words, the unquoted identifiers and the punctuation, in
+// order: never more bytes than the statement has). operator[] and iteration hand out
+// Token values whose text points into that buffer, valid for as long as the list is
+// alive and not assigned to. Positions are 32-bit: a statement is at most
+// max_allowed_packet (1 GiB) long.
+class Tokens {
+ public:
+  size_t size() const { return slots_.size(); }
+  bool empty() const { return slots_.empty(); }
+  Token operator[](size_t i) const {
+    const Slot &s = slots_[i];
+    return {s.kind, std::string_view(text_.data() + s.pos, s.len)};
+  }
+  class const_iterator {
+   public:
+    const_iterator(const Tokens *list, size_t i) : list_(list), i_(i) {}
+    Token operator*() const { return (*list_)[i_]; }
+    const_iterator &operator++() {
+      ++i_;
+      return *this;
+    }
+    bool operator!=(const const_iterator &o) const { return i_ != o.i_; }
+
+   private:
+    const Tokens *list_;
+    size_t i_;
+  };
+  const_iterator begin() const { return const_iterator(this, 0); }
+  const_iterator end() const { return const_iterator(this, slots_.size()); }
+
+  // For tokenize(): a token is the bytes put() between open() and close().
+  void reserve_text(size_t n) { text_.reserve(n); }
+  void open() { open_ = text_.size(); }
+  void put(char c) { text_.push_back(c); }
+  void close(Token::Kind kind) {
+    slots_.push_back({static_cast<uint32_t>(open_), static_cast<uint32_t>(text_.size() - open_),
+                      kind});
+  }
+
+ private:
+  struct Slot {
+    uint32_t pos, len;
+    Token::Kind kind;
+  };
+  std::vector<Slot> slots_;
+  std::string text_;
+  size_t open_ = 0;
 };
 
 // The server lexer's identifier characters (sql_lex.cc ident_map): what makes up a word,
@@ -103,9 +156,10 @@ inline bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
 // So SET@@global.x, SET@@max_execution_time and (SELECT@a:=... are SET, the system
 // variable, and "(" SELECT: reading '@' as a word character glued them into one word
 // and hid SET GLOBAL, the time limit and the subquery.
-inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escapes = true,
-                                   bool ansi_quotes = false, unsigned long server_version = 0) {
-  std::vector<Token> out;
+inline Tokens tokenize(const char *s, size_t n, bool backslash_escapes = true,
+                       bool ansi_quotes = false, unsigned long server_version = 0) {
+  Tokens out;
+  out.reserve_text(n);
   size_t i = 0;
   bool in_exec_comment = false;
   // Offset just past the last unquoted identifier word: a '.' exactly there, followed by
@@ -113,10 +167,15 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
   size_t ident_end = static_cast<size_t>(-1);
   bool force_ident = false;  // the next word directly follows an identifier separator
   const auto push_word = [&](size_t from, size_t to) {
-    std::string w;
+    out.open();
     for (size_t k = from; k < to; ++k)
-      w.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(s[k]))));
-    out.push_back({Token::kWord, std::move(w)});
+      out.put(static_cast<char>(std::toupper(static_cast<unsigned char>(s[k]))));
+    out.close(Token::kWord);
+  };
+  const auto push_punct = [&](char c) {
+    out.open();
+    out.put(c);
+    out.close(Token::kPunct);
   };
   // MY_LEX_REAL: the number starts at `from`, `dot` is its decimal point.
   const auto lex_real = [&](size_t from, size_t dot) {
@@ -137,7 +196,7 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       // MY_LEX_CHAR does and otherwise returns '-'.
       i = r;
       if (r < n && s[r] != '-') {
-        out.push_back({Token::kPunct, std::string(1, s[r])});
+        push_punct(s[r]);
         i = r + 1;
       }
       return;
@@ -265,20 +324,20 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
     }
     if (c == '`' || (c == '"' && ansi_quotes)) {
       const char q = c;
-      std::string ident;
+      out.open();
       ++i;
       while (i < n) {
         if (s[i] == q && i + 1 < n && s[i + 1] == q) {
-          ident.push_back(q);
+          out.put(q);
           i += 2;
         } else if (s[i] == q) {
           ++i;
           break;
         } else {
-          ident.push_back(s[i++]);
+          out.put(s[i++]);
         }
       }
-      out.push_back({Token::kQuotedIdent, ident});
+      out.close(Token::kQuotedIdent);
       continue;
     }
     if (c == '@') {
@@ -305,7 +364,7 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
         // Identifier separator: an identifier follows. (The word before it is an
         // identifier to the server even when spelled like a keyword, `where.a`; the
         // checks here match such a word as the keyword, which can only refuse more.)
-        out.push_back({Token::kPunct, "."});
+        push_punct('.');
         ++i;
         force_ident = true;
         continue;
@@ -361,13 +420,13 @@ inline std::vector<Token> tokenize(const char *s, size_t n, bool backslash_escap
       force_ident = false;
       continue;
     }
-    out.push_back({Token::kPunct, std::string(1, c)});
+    push_punct(c);
     ++i;
   }
   return out;
 }
 
-inline bool word_is(const std::vector<Token> &t, size_t i, std::string_view w) {
+inline bool word_is(const Tokens &t, size_t i, std::string_view w) {
   return i < t.size() && t[i].kind == Token::kWord && t[i].text == w;
 }
 
@@ -390,23 +449,37 @@ inline bool ieq(std::string_view a, std::string_view b) {
 // once for them: most statements have a single reading. The readings are made once per
 // statement and shared by all checks (each check tokenizing the text four times for
 // itself cost twelve passes over a large statement before it started).
-struct Readings {
-  std::vector<std::vector<Token>> tokens;
+//
+// What is kept of a reading is not its tokens but what the checks ask of them
+// (ReadingFacts): every check's token scan is run on a reading as soon as it is
+// tokenized, and the tokens are freed before the next reading is made. So one token list
+// is alive at a time, whatever the number of readings, and none while the checks decide.
+// Keeping the four lists of a statement at the size cap for the checks was most of the
+// memory a scan took.
+
+// The SET assignments of max_execution_time in one reading (see time_limit_sets).
+struct TimeLimitSets {
+  bool unbounded = false;      // one lifts the limit whatever the floor is
+  unsigned long long max = 0;  // the largest literal assigned otherwise
+  bool raises(unsigned long long floor) const { return unbounded || max > floor; }
 };
 
-inline Readings read_statement(const char *query, size_t len, unsigned long server_version = 0) {
-  const bool has_backslash = len != 0 && std::memchr(query, '\\', len) != nullptr;
-  const bool has_dquote = len != 0 && std::memchr(query, '"', len) != nullptr;
-  Readings r;
-  for (bool escapes : {true, false}) {
-    if (!escapes && !has_backslash) continue;
-    for (bool ansi : {false, true}) {
-      if (ansi && !has_dquote) continue;
-      r.tokens.push_back(tokenize(query, len, escapes, ansi, server_version));
-    }
-  }
-  return r;
-}
+struct ReadingFacts {
+  bool reads_file_writes_or_locks = false;
+  bool sets_global = false;
+  bool calls_into_tool_pack = false;
+  bool has_subquery = false;
+  bool pfs = false;         // pfs_tokens
+  bool sys_schema = false;  // sys_schema_tokens
+  TimeLimitSets time_limit_sets;
+};
+
+struct Readings {
+  std::vector<ReadingFacts> facts;  // one for each distinct reading
+};
+
+// Defined below, after the token scans it runs.
+inline Readings read_statement(const char *query, size_t len, unsigned long server_version = 0);
 
 // Statements longer than this are refused while any text check is in effect. The checks
 // run in the statement-start callback, before the watchdog knows the statement and where
@@ -417,20 +490,22 @@ constexpr size_t kMaxScannedStatementBytes = 1024 * 1024;
 
 inline bool statement_too_long_to_scan(size_t len) { return len > kMaxScannedStatementBytes; }
 
-inline bool reads_file_writes_or_locks(const std::vector<Token> &t) {
+inline bool reads_file_writes_or_locks(const Tokens &t) {
   for (size_t i = 0; i < t.size(); ++i) {
     // LOAD_FILE is a native function: a backquoted or ANSI-quoted name followed by '('
     // resolves to it too (confirmed on 8.4). A quoted name NOT followed by '(' is a column
     // or table name and reads no file, so the negative control stays allowed.
-    if ((t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
-        ieq(t[i].text, "LOAD_FILE") && i + 1 < t.size() && t[i + 1].kind == Token::kPunct &&
+    const Token tok = t[i];  // read once: this loop is most of a scan's time unoptimised
+    if (tok.kind == Token::kPunct) continue;
+    if (ieq(tok.text, "LOAD_FILE") && i + 1 < t.size() && t[i + 1].kind == Token::kPunct &&
         t[i + 1].text == "(")
       return true;
-    if (word_is(t, i, "INTO") && (word_is(t, i + 1, "OUTFILE") || word_is(t, i + 1, "DUMPFILE")))
+    if (tok.kind != Token::kWord) continue;
+    if (tok.text == "INTO" && (word_is(t, i + 1, "OUTFILE") || word_is(t, i + 1, "DUMPFILE")))
       return true;
-    if (word_is(t, i, "FOR") && (word_is(t, i + 1, "UPDATE") || word_is(t, i + 1, "SHARE")))
+    if (tok.text == "FOR" && (word_is(t, i + 1, "UPDATE") || word_is(t, i + 1, "SHARE")))
       return true;
-    if (word_is(t, i, "LOCK") && word_is(t, i + 1, "IN") && word_is(t, i + 2, "SHARE") &&
+    if (tok.text == "LOCK" && word_is(t, i + 1, "IN") && word_is(t, i + 2, "SHARE") &&
         word_is(t, i + 3, "MODE"))
       return true;
   }
@@ -438,9 +513,9 @@ inline bool reads_file_writes_or_locks(const std::vector<Token> &t) {
 }
 
 // A SET that changes global or persisted settings (session SET and user variables are fine).
-inline bool set_is_global(const std::vector<Token> &t) {
+inline bool set_is_global(const Tokens &t) {
   for (const Token &tok : t) {
-    if (tok.kind != Token::kWord) continue;
+    if (tok.kind != Token::kWord || tok.text.size() < 6) continue;  // "GLOBAL" is the shortest
     if (tok.text == "GLOBAL" || tok.text == "PERSIST" || tok.text == "PERSIST_ONLY" ||
         tok.text == "@@GLOBAL" || tok.text == "@@PERSIST" || tok.text == "@@PERSIST_ONLY")
       return true;
@@ -449,7 +524,7 @@ inline bool set_is_global(const std::vector<Token> &t) {
 }
 
 // CALL mysql_mcp.<routine>(...): a schema-qualified call into the tool pack.
-inline bool call_into_tool_pack(const std::vector<Token> &t) {
+inline bool call_into_tool_pack(const Tokens &t) {
   return word_is(t, 0, "CALL") && t.size() >= 4 &&
          (t[1].kind == Token::kWord || t[1].kind == Token::kQuotedIdent) &&
          ieq(t[1].text, "mysql_mcp") && t[2].kind == Token::kPunct && t[2].text == "." &&
@@ -478,7 +553,7 @@ inline bool read_only_command(std::string_view cmd) {
 }
 
 // A subquery: every subquery is parenthesized, "(" followed by SELECT, TABLE, VALUES or WITH.
-inline bool has_subquery(const std::vector<Token> &t) {
+inline bool has_subquery(const Tokens &t) {
   for (size_t i = 0; i + 1 < t.size(); ++i)
     if (t[i].kind == Token::kPunct && t[i].text == "(" &&
         (word_is(t, i + 1, "SELECT") || word_is(t, i + 1, "TABLE") ||
@@ -499,8 +574,8 @@ inline bool hides_table_reads(std::string_view cmd, const Readings &readings) {
   // Every quoting mode, as the other scans: with only the two non-ANSI readings, a
   // backslash-escaped quote next to an ANSI-quoted identifier put the subquery inside
   // a string in both (SET @a = '\\'', @"\\" = 1, @v = (SELECT ...), @"x" = 1, @b = 'y').
-  for (const std::vector<Token> &t : readings.tokens)
-    if (has_subquery(t)) return true;
+  for (const ReadingFacts &f : readings.facts)
+    if (f.has_subquery) return true;
   return false;
 }
 
@@ -677,10 +752,10 @@ inline const char *read_only_violation(std::string_view cmd, const char *query, 
                                        std::string_view client_charset = {}) {
   if (!read_only_command(cmd)) return "mcp.read_only";
   if (charset_text_scan_unsafe(client_charset, query, len)) return "mcp.read_only";
-  for (const std::vector<Token> &t : readings.tokens) {
-    if (reads_file_writes_or_locks(t)) return "mcp.read_only";
-    if (cmd == "set_option" && set_is_global(t)) return "mcp.read_only";
-    if (cmd == "call" && !call_into_tool_pack(t)) return "mcp.read_only";
+  for (const ReadingFacts &f : readings.facts) {
+    if (f.reads_file_writes_or_locks) return "mcp.read_only";
+    if (cmd == "set_option" && f.sets_global) return "mcp.read_only";
+    if (cmd == "call" && !f.calls_into_tool_pack) return "mcp.read_only";
   }
   return nullptr;
 }
@@ -710,35 +785,81 @@ inline bool within_floor(std::string_view value, unsigned long long floor) {
   return v > 0 && v <= floor;
 }
 
-// A SET of the session's max_execution_time that would lift the floor: to 0, above it, or
-// to anything but a literal (DEFAULT, an expression, a variable).
-inline bool set_raises_time_limit(const std::vector<Token> &t, unsigned long long floor) {
-  for (size_t i = 0; i < t.size(); ++i) {
+// The SET assignments of the session's max_execution_time in one reading: whether one of
+// them lifts the limit whatever the floor is (to 0, or to anything but a literal: DEFAULT,
+// an expression, a variable), and otherwise the largest literal assigned.
+//
+// The server does not look a system variable up by the bytes of its name but under the
+// collation of system names, utf8mb3_general_ci (set_var.cc: the variable hashes are
+// collation_unordered_map over system_charset_info). Checked on 8.4.11 and 26.10.0:
+//   - SET SESSION max_éxecution_time = 0 and SET_VAR(max_éxecution_time = 0) set
+//     max_execution_time, as does any other spelling whose letters that collation weighs
+//     like the ASCII ones. The collation is not reimplemented here: every such spelling
+//     that is not the ASCII name in some letter case has a byte >= 0x80, so an
+//     assignment to ANY name with such a byte counts as one that lifts the limit,
+//     whatever it names and whatever is assigned.
+//   - The collation pads with spaces, so SET `max_execution_time ` = 0 sets it too (a
+//     trailing tab or a leading space does not). Trailing spaces of a quoted name are
+//     ignored here as well; a trailing U+00A0, which also works, has bytes >= 0x80.
+// What the first rule refuses under a floor beyond system variables: SET of a user
+// variable whose unquoted name has such a byte (SET @é = 1; the tokenizer ends an
+// unquoted "@" name at the first one, so the rest reads as a name of its own) and an
+// "=" comparison of such a column inside a SET expression. SET @`é` = 1, and such bytes
+// in values and strings, are not affected.
+inline TimeLimitSets time_limit_sets(const Tokens &t) {
+  TimeLimitSets sets;
+  // Every assignment, "=" or ":=", and the name in front of it.
+  for (size_t eq = 1; eq < t.size(); ++eq) {
+    if (!(t[eq].kind == Token::kPunct && t[eq].text == "=")) continue;
+    size_t i = eq - 1;
+    if (t[i].kind == Token::kPunct && t[i].text == ":") {
+      if (i == 0) continue;
+      --i;
+    }
     // The variable name may be quoted: SET `max_execution_time` = 0,
     // SET @@session.`max_execution_time` = 0 and SET @@`max_execution_time` = 0 all
     // assign the system variable.
-    const bool user_var_quoted = t[i].kind == Token::kQuotedIdent && i >= 1 &&
+    const Token tok = t[i];
+    if (tok.kind != Token::kWord && tok.kind != Token::kQuotedIdent) continue;
+    const bool user_var_quoted = tok.kind == Token::kQuotedIdent && i >= 1 &&
                                  t[i - 1].kind == Token::kWord && t[i - 1].text == "@";
-    const bool name = !user_var_quoted &&
-                      (t[i].kind == Token::kWord || t[i].kind == Token::kQuotedIdent) &&
-                      ieq(t[i].text, "MAX_EXECUTION_TIME");
-    if (!name && !(t[i].kind == Token::kWord && t[i].text == "@@MAX_EXECUTION_TIME")) continue;
-    size_t j = i + 1;
-    if (j < t.size() && t[j].kind == Token::kPunct && t[j].text == ":") ++j;
-    if (!(j < t.size() && t[j].kind == Token::kPunct && t[j].text == "=")) continue;  // not assigned
-    ++j;
+    if (user_var_quoted) continue;
+    std::string_view name = tok.text;
+    if (tok.kind == Token::kQuotedIdent)
+      while (!name.empty() && name.back() == ' ') name.remove_suffix(1);
+    const bool foreign = has_non_ascii_bytes(name.data(), name.size());
+    if (!foreign && !ieq(name, "MAX_EXECUTION_TIME") &&
+        !(tok.kind == Token::kWord && name == "@@MAX_EXECUTION_TIME"))
+      continue;
+    const size_t j = eq + 1;
     const bool literal = j < t.size() && t[j].kind == Token::kWord &&
                          (j + 1 == t.size() || (t[j + 1].kind == Token::kPunct &&
                                                 (t[j + 1].text == "," || t[j + 1].text == ";")));
-    if (!literal || !within_floor(t[j].text, floor)) return true;
+    if (foreign || !literal || !all_digits(t[j].text)) {
+      sets.unbounded = true;
+      continue;
+    }
+    const unsigned long long v = std::stoull(std::string(t[j].text));
+    if (v == 0) sets.unbounded = true;
+    if (v > sets.max) sets.max = v;
   }
-  return false;
+  return sets;
+}
+
+// A SET of the session's max_execution_time that would lift the floor: to 0, above it, or
+// to anything but a literal.
+inline bool set_raises_time_limit(const Tokens &t, unsigned long long floor) {
+  return time_limit_sets(t).raises(floor);
 }
 
 // An optimizer hint (/*+ ... */) that sets the statement's time limit, either
 // MAX_EXECUTION_TIME(n) or SET_VAR(max_execution_time = n), to 0, above the floor, or to
 // something that is not a literal. Searched in the raw text, so a hint-like string literal
 // is also refused; that only errs on the safe side.
+// SET_VAR names its variable under the same collation as SET (see time_limit_sets), so a
+// SET_VAR whose variable name has a byte >= 0x80 is refused as well, whatever it names:
+// SET_VAR(max_éxecution_time = 5) sets max_execution_time. The name is what stands
+// between SET_VAR and its '='; the value after the '=' may hold any bytes.
 inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long floor) {
   std::string upper(s, n);
   for (char &c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -762,6 +883,13 @@ inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long f
       if (after >= body.size() || (body[after] != ')' && body[after] != ',')) return true;
       k = e;
     }
+    k = 0;
+    while ((k = body.find("SET_VAR", k)) != std::string::npos) {
+      k += std::strlen("SET_VAR");
+      size_t eq = body.find('=', k);
+      if (eq == std::string::npos) eq = body.size();
+      if (has_non_ascii_bytes(body.data() + k, eq - k)) return true;
+    }
     if (end == std::string::npos) break;
     pos = end + 2;
   }
@@ -776,8 +904,8 @@ inline const char *time_limit_violation(std::string_view cmd, const char *query,
   if (floor == 0) return nullptr;
   if (hint_raises_time_limit(query, len, floor)) return "mcp.max_execution_time_ms";
   if (cmd == "set_option") {
-    for (const std::vector<Token> &t : readings.tokens)
-      if (set_raises_time_limit(t, floor)) return "mcp.max_execution_time_ms";
+    for (const ReadingFacts &f : readings.facts)
+      if (f.time_limit_sets.raises(floor)) return "mcp.max_execution_time_ms";
   }
   return nullptr;
 }
@@ -945,7 +1073,7 @@ inline bool identifier_is(const Token &t, std::string_view name) {
 //     happens to be called performance_schema. Text inside string literals is not an
 //     identifier and does not count.
 // Both parts fail closed, and over-block on purpose.
-inline bool pfs_tokens(const std::vector<Token> &t) {
+inline bool pfs_tokens(const Tokens &t) {
   for (size_t i = 0; i < t.size(); ++i) {
     if (!identifier_is(t[i], "performance_schema")) continue;
     const bool allowed = i + 2 < t.size() && t[i + 1].kind == Token::kPunct &&
@@ -1000,8 +1128,8 @@ inline bool reads_pfs_history(std::string_view cmd, const char *query, size_t le
   if (current_schema_refuses("performance_schema", cmd, query, len, current_schema, schema_known))
     return true;
   if (cmd == "change_db") return false;  // USE performance_schema: refused from then on
-  for (const std::vector<Token> &t : readings.tokens)
-    if (pfs_tokens(t)) return true;
+  for (const ReadingFacts &f : readings.facts)
+    if (f.pfs) return true;
   return false;
 }
 
@@ -1027,7 +1155,7 @@ inline bool reads_pfs_history(std::string_view cmd, const char *query, size_t le
 //     can only reach sys through the current schema. SELECT DATABASE(), spelled exactly
 //     so, is let through as well: the mysql client of 8.4 sends it before every USE,
 //     and could not leave sys otherwise.
-inline bool sys_schema_tokens(const std::vector<Token> &t) {
+inline bool sys_schema_tokens(const Tokens &t) {
   for (size_t i = 0; i + 2 < t.size(); ++i)
     if (identifier_is(t[i], "sys") && t[i + 1].kind == Token::kPunct && t[i + 1].text == "." &&
         (t[i + 2].kind == Token::kWord || t[i + 2].kind == Token::kQuotedIdent ||
@@ -1036,12 +1164,35 @@ inline bool sys_schema_tokens(const std::vector<Token> &t) {
   return false;
 }
 
+inline Readings read_statement(const char *query, size_t len, unsigned long server_version) {
+  const bool has_backslash = len != 0 && std::memchr(query, '\\', len) != nullptr;
+  const bool has_dquote = len != 0 && std::memchr(query, '"', len) != nullptr;
+  Readings r;
+  for (bool escapes : {true, false}) {
+    if (!escapes && !has_backslash) continue;
+    for (bool ansi : {false, true}) {
+      if (ansi && !has_dquote) continue;
+      const Tokens t = tokenize(query, len, escapes, ansi, server_version);
+      ReadingFacts f;
+      f.reads_file_writes_or_locks = reads_file_writes_or_locks(t);
+      f.sets_global = set_is_global(t);
+      f.calls_into_tool_pack = call_into_tool_pack(t);
+      f.has_subquery = has_subquery(t);
+      f.pfs = pfs_tokens(t);
+      f.sys_schema = sys_schema_tokens(t);
+      f.time_limit_sets = time_limit_sets(t);
+      r.facts.push_back(f);
+    }
+  }
+  return r;
+}
+
 inline bool uses_sys_schema(std::string_view cmd, const char *query, size_t len,
                             const Readings &readings, std::string_view current_schema,
                             bool schema_known) {
   if (current_schema_refuses("sys", cmd, query, len, current_schema, schema_known)) return true;
-  for (const std::vector<Token> &t : readings.tokens)
-    if (sys_schema_tokens(t)) return true;
+  for (const ReadingFacts &f : readings.facts)
+    if (f.sys_schema) return true;
   return false;
 }
 

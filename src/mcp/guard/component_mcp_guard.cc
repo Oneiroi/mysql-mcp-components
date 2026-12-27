@@ -68,6 +68,8 @@
 #include <mysql/components/util/event_tracking/event_tracking_query_consumer_helper.h>
 #include <mysql/components/util/event_tracking/event_tracking_table_access_consumer_helper.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -84,6 +86,7 @@
 #include <vector>
 
 #include "mcp_guard_policy.h"
+#include "mcp_guard_watchdog.h"
 // In-tree layout of MYSQL_H for the session THD (same access as component_mcp_session_probe).
 #include "sql/server_component/mysql_command_services_imp.h"
 
@@ -208,6 +211,10 @@ bool opt_test_kill_mismatch = false;
 // Test-only: drop the statement end events of MCP sessions, as when the server raises
 // none for an accepted start (another audit consumer refused the same start event).
 bool opt_test_drop_statement_end = false;
+// Test-only: every watchdog kill first sleeps this many milliseconds, before it has a
+// session: a kill that is blocked, as on the component registry's lock during an
+// UNINSTALL COMPONENT.
+unsigned long opt_test_kill_delay_ms = 0;
 #endif
 unsigned long opt_max_execution_time_ms = 0;  // 0: no floor
 unsigned long opt_tool_calls_history_size = 1000;  // rows of performance_schema.mcp_tool_calls
@@ -263,6 +270,7 @@ bool bool_registered[kBoolVarCount] = {};
 #ifdef MCP_GUARD_TEST_HOOKS
 bool test_mismatch_registered = false;
 bool test_drop_end_registered = false;
+bool test_kill_delay_registered = false;
 #endif
 bool allowed_registered = false;
 bool time_registered = false;
@@ -316,6 +324,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_drop_end_registered = false;
+  }
+  if (test_kill_delay_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_kill_delay_ms"))
+      failed = true;
+    else
+      test_kill_delay_registered = false;
   }
 #endif
   return failed;
@@ -432,6 +447,18 @@ bool register_sysvars() {
             &test_arg, &opt_test_drop_statement_end))
       return true;
     test_drop_end_registered = true;
+    INTEGRAL_CHECK_ARG(ulong) delay_arg;
+    delay_arg.def_val = 0;
+    delay_arg.min_val = 0;
+    delay_arg.max_val = 60000;
+    delay_arg.blk_sz = 0;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_kill_delay_ms",
+            PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+            "Test only: milliseconds every watchdog kill waits before it connects", nullptr,
+            nullptr, &delay_arg, &opt_test_kill_delay_ms))
+      return true;
+    test_kill_delay_registered = true;
   }
 #endif
   // A persisted or command-line value is stored without the update callback: parse it.
@@ -487,289 +514,159 @@ struct WatchdogInternalScope {
   ~WatchdogInternalScope() { tls_watchdog_internal = prev; }
 };
 
-// MySQL's max_execution_time covers only top-level read-only SELECT statements. Watch every
-// top-level MCP statement so the same floor also stops DO, stored-program calls and lock waits.
-class StatementWatchdog {
- public:
-  using Clock = std::chrono::steady_clock;
+// The statement watchdog (mcp_guard_watchdog.h) and the kill it sends.
+using mcp_guard::StatementWatchdog;
+using KillResult = StatementWatchdog::KillResult;
 
-  // Returns false when the thread could not be created: component init must then fail
-  // cleanly instead of letting std::thread's exception escape into mysqld's init path.
-  bool start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (thread_.joinable()) return true;
-    stopping_ = false;
-    paused_ = false;
-    try {
-      thread_ = std::thread([this] { run(); });
-    } catch (const std::system_error &) {
-      return false;
-    }
-    return true;
-  }
+void log_watchdog(unsigned long long connection_id, const std::string &what) {
+  if (log_bi == nullptr) return;
+  LogEvent()
+      .type(LOG_TYPE_ERROR)
+      .prio(WARNING_LEVEL)
+      .errcode(kErLogPrintfMsg)
+      .subsys("mcp_guard")
+      .component("component: mcp_guard")
+      .message("mcp_guard: watchdog: MCP connection %llu: %s", connection_id, what.c_str());
+}
 
-  // Call pause() first when stopping from component deinit; see pause().
-  void stop() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!thread_.joinable()) return;
-      stopping_ = true;
-    }
-    cv_.notify_all();
-    thread_.join();
-  }
+// The session THD behind a command-service handle (set by connect).
+MYSQL_THD session_thd(MYSQL_H h) {
+  auto *handle = reinterpret_cast<Mysql_handle *>(h);
+  return handle == nullptr || handle->mysql == nullptr ? nullptr
+                                                       : static_cast<MYSQL_THD>(handle->mysql->thd);
+}
 
-  // UNINSTALL COMPONENT runs deinit while the server holds the component registry's
-  // write lock (dynamic_loader.cc: lock_registry_for_write is held through
-  // unload_do_deinitialize_components), and a kill session takes the registry's read
-  // lock to acquire its services (mysql_command_services_imp.cc: srv_registry->acquire).
-  // Joining the worker from deinit while a kill is in flight would therefore wait on a
-  // thread that waits on the lock deinit's caller holds: the server hangs with the
-  // registry locked. So deinit first pauses the worker: pause() fails when a batch of
-  // kills is in progress (the uninstall then fails and can be repeated; nothing was
-  // changed), and otherwise guarantees that no kill starts until resume() or stop().
-  bool pause() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (in_kill_) return false;
-    paused_ = true;
-    return true;
-  }
-
-  void resume() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      paused_ = false;
-    }
-    cv_.notify_all();
-  }
-
-  uint64_t add(unsigned long long connection_id, const std::string &account,
-               unsigned long timeout_ms) {
-    const size_t at = account.rfind('@');
-    if (connection_id == 0 || timeout_ms == 0 || at == std::string::npos) return 0;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t ticket = next_++;
-    entries_[ticket] = {Clock::now() + std::chrono::milliseconds(timeout_ms), connection_id,
-                        account.substr(0, at), account.substr(at + 1)};
-    cv_.notify_all();
-    return ticket;
-  }
-
-  void remove(uint64_t ticket) {
-    if (ticket == 0) return;
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait(lock, [&] {
-      auto it = entries_.find(ticket);
-      return it == entries_.end() || !it->second.busy;
-    });
-    entries_.erase(ticket);
-  }
-
- private:
-  static constexpr std::chrono::seconds kRekill{5}, kRetry{1};
-
-  struct Entry {
-    Clock::time_point next;
-    unsigned long long connection_id;
-    std::string user, host;
-    bool busy = false;
-    bool denied_logged = false;  // the 1095 refusal of this statement's KILL was logged
-  };
-
-  void run() {
-    mysql_service_mysql_command_thread->init();
-    std::unique_lock<std::mutex> lock(mutex_);
-    while (!stopping_) {
-      if (paused_) {  // deinit is deciding: start no kill (see pause())
-        cv_.wait(lock, [&] { return !paused_ || stopping_; });
-        continue;
-      }
-      auto next = Clock::time_point::max();
-      for (const auto &[ticket, e] : entries_)
-        if (!e.busy && e.next < next) next = e.next;
-      if (next == Clock::time_point::max())
-        cv_.wait(lock);
-      else
-        cv_.wait_until(lock, next);
-      if (stopping_) break;
-      if (paused_) continue;
-      std::vector<std::pair<uint64_t, Entry>> due;
-      const auto now = Clock::now();
-      for (auto &[ticket, e] : entries_)
-        if (!e.busy && e.next <= now) {
-          e.busy = true;
-          due.emplace_back(ticket, e);
-        }
-      if (due.empty()) continue;
-      // Kill each due ticket and release it as soon as its own kill returns, so a
-      // session thread blocked in remove() does not wait for the LATER tickets in the
-      // batch's connect-and-kill round trips. Kills remain sequential in ticket order
-      // (an earlier ticket's kill still delays a later one), which keeps each
-      // statement's late-kill sequencing intact.
-      in_kill_ = true;  // from here until the batch is done, pause() fails
-      lock.unlock();
-      for (const auto &[ticket, e] : due) {
-        const KillResult r = kill_query(e);
-        lock.lock();
-        if (auto it = entries_.find(ticket); it != entries_.end()) {
-          if (r == KillResult::kPermanent) {
-            entries_.erase(it);  // retrying cannot help; logged by kill_query
-          } else {
-            if (r == KillResult::kDenied) it->second.denied_logged = true;
-            it->second.busy = false;
-            it->second.next = Clock::now() + (r == KillResult::kRetry ? kRetry : kRekill);
-          }
-        }
-        cv_.notify_all();
-        lock.unlock();
-      }
-      lock.lock();  // the loop top iterates entries_ and waits with the lock held
-      in_kill_ = false;
-    }
-    lock.unlock();
-    mysql_service_mysql_command_thread->end();
-  }
-
-  enum class KillResult {
-    kSent,      // the KILL reached the server (including "already finished"): re-kill later
-    kRetry,     // the kill session could not be made: try again at the short retry
-    kDenied,    // the server refused this KILL (1095), which can be a passing state:
-                // keep the entry and try again at the re-kill interval
-    kPermanent  // this entry can never kill (logged): drop it, stop retrying
-  };
-
-  static void log_watchdog(unsigned long long connection_id, const std::string &what) {
-    if (log_bi == nullptr) return;
-    LogEvent()
-        .type(LOG_TYPE_ERROR)
-        .prio(WARNING_LEVEL)
-        .errcode(kErLogPrintfMsg)
-        .subsys("mcp_guard")
-        .component("component: mcp_guard")
-        .message("mcp_guard: watchdog: MCP connection %llu: %s", connection_id, what.c_str());
-  }
-
-  // The session THD behind a command-service handle (set by connect).
-  static MYSQL_THD session_thd(MYSQL_H h) {
-    auto *handle = reinterpret_cast<Mysql_handle *>(h);
-    return handle == nullptr || handle->mysql == nullptr ? nullptr
-                                                         : static_cast<MYSQL_THD>(handle->mysql->thd);
-  }
-
-  static KillResult kill_query(const Entry &e) {
-    // F5: RAII-scoped over the whole operation — set before connect, restored after
-    // close on every early return, previous value preserved.
-    WatchdogInternalScope wscope;
-    MYSQL_H h = nullptr;
-    if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return KillResult::kRetry;
-    if (mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_PROTOCOL, "local") ||
-        mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_USER_NAME, e.user.c_str()) ||
-        mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_HOST_NAME, e.host.c_str()) ||
-        mysql_service_mysql_command_factory->connect(h)) {
-      mysql_service_mysql_command_factory->close(h);
-      return KillResult::kRetry;
-    }
-    // Command-service sessions start unaudited (Srv_session sets m_audited=false), so an
-    // unannounced session's KILL raises NO statement event and the query callback's
-    // identity gate below would never run. Emit CONNECT to turn auditing on (and
-    // DISCONNECT before close on every path out of an announced session); fail closed
-    // (retry without running KILL) if the session cannot be announced to the guard.
-    MYSQL_THD kthd = session_thd(h);
-    if (kthd == nullptr || mysql_service_mysql_audit_api_connection == nullptr ||
-        mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_CONNECT) != 0) {
-      if (kthd != nullptr && mysql_service_mysql_audit_api_connection != nullptr)
-        mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
-      mysql_service_mysql_command_factory->close(h);
-      return KillResult::kRetry;
-    }
-    // Fail closed: the query callback (on this thread while the command runs) refuses the
-    // statement unless the kill session's effective account is exactly the registered
-    // one, so the KILL only takes effect on an exact match.
-    const std::string account = e.user + "@" + e.host;
-    // A refused or pointless KILL is recognised below by error number, and on 8.4 (where
-    // the command service does not report a statement's error number, see below) by the
-    // message text, which the server writes in the session's lc_messages. Pin the kill
-    // session to en_US so that text is the English one whatever the global lc_messages
-    // is. Best effort: if the SET fails the number is still matched, and an unrecognised
-    // error is retried as before. It runs before the identity gate is armed, as an
-    // ordinary session SET of this internal session.
-    static constexpr std::string_view kEnglish = "SET SESSION lc_messages = 'en_US'";
-    mysql_service_mysql_command_query->query(h, kEnglish.data(), kEnglish.size());
-    tls_kill_account = &account;
+// One kill, on the watchdog thread (StatementWatchdog::Hooks::kill).
+KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::KillGate &gate) {
+  // F5: RAII-scoped over the whole operation — set before connect, restored after
+  // close on every early return, previous value preserved.
+  WatchdogInternalScope wscope;
 #ifdef MCP_GUARD_TEST_HOOKS
-    std::string test_wrong_account;
-    if (opt_test_kill_mismatch) {
-      test_wrong_account = "mismatch-" + account;
-      tls_kill_account = &test_wrong_account;
-    }
+  // A kill that is blocked before it has a session, as on the registry lock.
+  if (opt_test_kill_delay_ms != 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(opt_test_kill_delay_ms));
 #endif
-    tls_kill_identity_rejected = false;
-    const std::string sql = "KILL QUERY " + std::to_string(e.connection_id);
-    const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
-    const bool id_rejected = tls_kill_identity_rejected;
-    tls_kill_account = nullptr;
-    tls_kill_identity_rejected = false;
-    unsigned int err = 0;
-    char msg[1024] = {0};
-    char *msg_ptr = msg;
-    if (!sent) {
-      mysql_service_mysql_command_error_info->sql_errno(h, &err);
-      // On a "local" protocol connection the command backend reports a statement's
-      // error through its own context (sql_error), not through the client library's
-      // mysql_errno, which stays 0 on 8.4 (checked against the 8.4.11 source:
-      // csi_advanced_command routes errors to the consumer's Dom_ctx; 9.7.2 and 26.10.0
-      // read the number from that context, so there sql_errno is right). Match the
-      // message as well as the number: the kill session's lc_messages was set to en_US
-      // above, so the text matched below is not a localized one. Use the returned
-      // pointer (sql_error copies into the caller's buffer on 8.4-26.10 and sets
-      // msg_ptr to it).
-      mysql_service_mysql_command_error_info->sql_error(h, &msg_ptr);
-    }
-    const std::string err_msg = msg_ptr != nullptr ? msg_ptr : "";
-    mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
+  MYSQL_H h = nullptr;
+  if (mysql_service_mysql_command_factory->init(&h) || h == nullptr) return KillResult::kRetry;
+  if (mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_PROTOCOL, "local") ||
+      mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_USER_NAME, e.user.c_str()) ||
+      mysql_service_mysql_command_options->set(h, MYSQL_COMMAND_HOST_NAME, e.host.c_str()) ||
+      mysql_service_mysql_command_factory->connect(h)) {
     mysql_service_mysql_command_factory->close(h);
-    if (id_rejected) {
-      log_watchdog(e.connection_id,
-                   "kill session's effective account is not the registered one; KILL "
-                   "refused before it ran; statement left running");
-      return KillResult::kPermanent;
-    }
-    if (sent || err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
-      return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
-    if (err == 1095 || std::strstr(err_msg.c_str(), "not owner of thread") != nullptr) {
-      // "You are not owner of thread" (1095): MySQL checks KILL against the user the
-      // target session is running as at that moment. Two cases look the same here:
-      //  - a proxy-authenticated session (login: the proxy user, effective: the MCP
-      //    account), which the impersonated account can never kill;
-      //  - a session that is inside a SQL SECURITY DEFINER routine right now, running
-      //    as the definer. That passes: once the routine returns, the KILL works.
-      // Dropping the ticket on 1095 let a statement escape the floor for good by being
-      // inside a definer routine when its one kill arrived (DO f(), f(), ..., SLEEP(n)).
-      // So the ticket is kept and the kill tried again at the re-kill interval, not the
-      // 1 s retry, with one log line per statement. For a proxy session that means a
-      // kill session every 5 s for as long as the statement runs.
-      if (!e.denied_logged)
-        log_watchdog(e.connection_id,
-                     std::string("KILL QUERY denied (error 1095): the target session is not "
-                                 "running as the registered account (proxy authentication, "
-                                 "or inside a SQL SECURITY DEFINER routine): ") +
-                         err_msg + "; statement left running, kill retried every 5 s");
-      return KillResult::kDenied;
-    }
     return KillResult::kRetry;
   }
+  // Command-service sessions start unaudited (Srv_session sets m_audited=false), so an
+  // unannounced session's KILL raises NO statement event and the query callback's
+  // identity gate below would never run. Emit CONNECT to turn auditing on (and
+  // DISCONNECT before close on every path out of an announced session); fail closed
+  // (retry without running KILL) if the session cannot be announced to the guard.
+  MYSQL_THD kthd = session_thd(h);
+  if (kthd == nullptr || mysql_service_mysql_audit_api_connection == nullptr ||
+      mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_CONNECT) != 0) {
+    if (kthd != nullptr && mysql_service_mysql_audit_api_connection != nullptr)
+      mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
+    mysql_service_mysql_command_factory->close(h);
+    return KillResult::kRetry;
+  }
+  // Fail closed: the query callback (on this thread while the command runs) refuses the
+  // statement unless the kill session's effective account is exactly the registered
+  // one, so the KILL only takes effect on an exact match.
+  const std::string account = e.user + "@" + e.host;
+  // A refused or pointless KILL is recognised below by error number, and on 8.4 (where
+  // the command service does not report a statement's error number, see below) by the
+  // message text, which the server writes in the session's lc_messages. Pin the kill
+  // session to en_US so that text is the English one whatever the global lc_messages
+  // is. Best effort: if the SET fails the number is still matched, and an unrecognised
+  // error is retried as before. It runs before the identity gate is armed, as an
+  // ordinary session SET of this internal session.
+  static constexpr std::string_view kEnglish = "SET SESSION lc_messages = 'en_US'";
+  mysql_service_mysql_command_query->query(h, kEnglish.data(), kEnglish.size());
+  tls_kill_account = &account;
+#ifdef MCP_GUARD_TEST_HOOKS
+  std::string test_wrong_account;
+  if (opt_test_kill_mismatch) {
+    test_wrong_account = "mismatch-" + account;
+    tls_kill_account = &test_wrong_account;
+  }
+#endif
+  tls_kill_identity_rejected = false;
+  const std::string sql = "KILL QUERY " + std::to_string(e.connection_id);
+  // The gate, as late as it can be: the session is connected and announced, and what
+  // follows is the KILL statement alone. A statement that has ended by now gets no KILL;
+  // one that ends from here on waits, in StatementWatchdog::remove(), until landed().
+  if (!gate.admit()) {
+    tls_kill_account = nullptr;
+    mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
+    mysql_service_mysql_command_factory->close(h);
+    return KillResult::kCancelled;
+  }
+  const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
+  gate.landed();  // before anything else: close() below takes the registry lock
+  const bool id_rejected = tls_kill_identity_rejected;
+  tls_kill_account = nullptr;
+  tls_kill_identity_rejected = false;
+  unsigned int err = 0;
+  char msg[1024] = {0};
+  char *msg_ptr = msg;
+  if (!sent) {
+    mysql_service_mysql_command_error_info->sql_errno(h, &err);
+    // On a "local" protocol connection the command backend reports a statement's
+    // error through its own context (sql_error), not through the client library's
+    // mysql_errno, which stays 0 on 8.4 (checked against the 8.4.11 source:
+    // csi_advanced_command routes errors to the consumer's Dom_ctx; 9.7.2 and 26.10.0
+    // read the number from that context, so there sql_errno is right). Match the
+    // message as well as the number: the kill session's lc_messages was set to en_US
+    // above, so the text matched below is not a localized one. Use the returned
+    // pointer (sql_error copies into the caller's buffer on 8.4-26.10 and sets
+    // msg_ptr to it).
+    mysql_service_mysql_command_error_info->sql_error(h, &msg_ptr);
+  }
+  const std::string err_msg = msg_ptr != nullptr ? msg_ptr : "";
+  mysql_service_mysql_audit_api_connection->emit(kthd, MYSQL_AUDIT_CONNECTION_DISCONNECT);
+  mysql_service_mysql_command_factory->close(h);
+  if (id_rejected) {
+    log_watchdog(e.connection_id,
+                 "kill session's effective account is not the registered one; KILL "
+                 "refused before it ran; statement left running");
+    return KillResult::kPermanent;
+  }
+  if (sent || err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
+    return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
+  if (err == 1095 || std::strstr(err_msg.c_str(), "not owner of thread") != nullptr) {
+    // "You are not owner of thread" (1095): MySQL checks KILL against the user the
+    // target session is running as at that moment. Two cases look the same here:
+    //  - a proxy-authenticated session (login: the proxy user, effective: the MCP
+    //    account), which the impersonated account can never kill;
+    //  - a session that is inside a SQL SECURITY DEFINER routine right now, running
+    //    as the definer. That passes: once the routine returns, the KILL works.
+    // Dropping the ticket on 1095 let a statement escape the floor for good by being
+    // inside a definer routine when its one kill arrived (DO f(), f(), ..., SLEEP(n)).
+    // So the ticket is kept and the kill tried again at the re-kill interval, not the
+    // 1 s retry, with one log line per statement. For a proxy session that means a
+    // kill session every 5 s for as long as the statement runs.
+    if (!e.denied_logged)
+      log_watchdog(e.connection_id,
+                   std::string("KILL QUERY denied (error 1095): the target session is not "
+                               "running as the registered account (proxy authentication, "
+                               "or inside a SQL SECURITY DEFINER routine): ") +
+                       err_msg + "; statement left running, kill retried every 5 s");
+    return KillResult::kDenied;
+  }
+  return KillResult::kRetry;
+}
 
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  std::map<uint64_t, Entry> entries_;
-  uint64_t next_ = 1;
-  bool stopping_ = false;
-  bool paused_ = false;   // deinit asked the worker to start no kill
-  bool in_kill_ = false;  // the worker is running a batch of kills, mutex released
-  std::thread thread_;
-};
+void watchdog_thread_init() { mysql_service_mysql_command_thread->init(); }
+void watchdog_thread_end() { mysql_service_mysql_command_thread->end(); }
 
-StatementWatchdog statement_watchdog;
+StatementWatchdog::Hooks watchdog_hooks() {
+  StatementWatchdog::Hooks hooks;
+  hooks.thread_init = watchdog_thread_init;
+  hooks.thread_end = watchdog_thread_end;
+  hooks.kill = kill_query;
+  return hooks;
+}
+
+StatementWatchdog statement_watchdog(watchdog_hooks());
 
 // ----- MCP session marker (per THD) ---------------------------------------------------
 
@@ -784,6 +681,11 @@ struct SessionState {
   std::string call_tool, call_req;  // its tool and request id
   bool in_call_statement = false;   // a labeled top-level statement is running
   uint64_t watch_ticket = 0;        // statement watchdog registration, or 0
+  // The ticket of an earlier statement whose KILL was executing when the statement ended
+  // and had not returned when the guard stopped waiting for it (StatementWatchdog::
+  // remove() returned false), or 0. That KILL can still arrive, on whatever the session
+  // runs then: its statements are refused until the KILL has returned.
+  uint64_t late_kill_ticket = 0;
   // Top-level statement starts without a matching end: 1 for the outermost running
   // statement (the one that owns watch_ticket), higher for the prepared statement an
   // EXECUTE runs inside itself. Statements of a stored program raise nested
@@ -812,6 +714,19 @@ mysql_thd_store_slot session_slot = nullptr;
 // with an impersonated account) are classified at their first statement.
 SessionState not_mcp_marker;
 SessionState *const kNotMcp = &not_mcp_marker;
+
+// The session's watched statement has ended (or lost its end): drop its ticket. See
+// StatementWatchdog for what this waits for, and for the one case in which the
+// statement's KILL can still arrive afterwards, which is remembered in the state.
+void unwatch(SessionState *state, unsigned long long connection_id) {
+  if (!statement_watchdog.remove(state->watch_ticket)) {
+    state->late_kill_ticket = state->watch_ticket;
+    log_watchdog(connection_id,
+                 "the KILL QUERY of a statement that has ended did not return in time; the "
+                 "session's statements are refused until it has");
+  }
+  state->watch_ticket = 0;
+}
 
 // Frees an MCP session's state (the only allocated kind) and uncounts it.
 void drop_state(SessionState *state) {
@@ -1350,8 +1265,7 @@ bool Event_tracking_connection_implementation::callback(
           // Change-user happens between statements, and discards the session's prepared
           // statements (THD::cleanup_connection), so the charset history starts again
           // with the charset the next statement is seen under.
-          statement_watchdog.remove(state->watch_ticket);
-          state->watch_ticket = 0;
+          unwatch(state, data->connection_id);
           state->nesting = 0;
           state->execute_pending = false;
           state->had_non_utf8_charset = false;
@@ -1450,8 +1364,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     // unregister the outer's deadline while the outer statement is still running.
     if (state->nesting > 0) --state->nesting;
     if (state->nesting == 0) {
-      statement_watchdog.remove(state->watch_ticket);
-      state->watch_ticket = 0;
+      unwatch(state, data->connection_id);
       state->execute_pending = false;
     }
     track_statement_end(state, data->status);  // performance_schema.mcp_tool_calls
@@ -1517,8 +1430,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     const bool inside_open = state->nesting > 0;
     if (inside_open) prepared_text = true;  // fail closed, also for the left-over case
     if (!(inside_open && state->execute_pending)) {
-      statement_watchdog.remove(state->watch_ticket);  // no-op for ticket 0
-      state->watch_ticket = 0;
+      unwatch(state, data->connection_id);  // no-op for ticket 0
       state->nesting = 0;
     }
     state->execute_pending = false;
@@ -1536,6 +1448,16 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     }
     return r;
   };
+  // The KILL QUERY of an earlier statement of this session may still arrive (see
+  // SessionState::late_kill_ticket): it would interrupt this statement, which is within
+  // its own time. Refused, by name, until that KILL has returned.
+  if (top_level_event && state->late_kill_ticket != 0) {
+    if (statement_watchdog.landing(state->late_kill_ticket))
+      return refuse("mcp.max_execution_time_ms",
+                    "the KILL QUERY of an earlier statement of this session, which ran "
+                    "past the limit, has not returned yet; try again");
+    state->late_kill_ticket = 0;
+  }
   // F5: the watchdog's internal kill session runs its KILL QUERY even while admission
   // is closed; the identity gate above is unaffected and still runs first.
   if (!opt_enabled && !tls_watchdog_internal) return refuse("mcp.enabled");
@@ -1674,20 +1596,61 @@ bool Event_tracking_table_access_implementation::callback(
 
 namespace {
 
-mysql_service_status_t mcp_guard_deinit_paused();
+mysql_service_status_t mcp_guard_deinit_paused(bool watchdog_quiet);
 
-// Deinit runs under the component registry's write lock, which a kill session needs: the
-// watchdog is paused first, and the uninstall fails (to be repeated) when a kill is in
-// flight right now; see StatementWatchdog::pause(). A deinit that fails later leaves the
-// component installed, so the watchdog is resumed.
+// Keeps this library mapped until the process exits, whatever the server unloads: for a
+// watchdog thread that has to be left behind inside a kill (StatementWatchdog::abandon).
+// The server's dlclose then neither unmaps the code that thread returns into nor runs
+// the static destructors under it; a later INSTALL COMPONENT gets the same mapping (and
+// so the library file as it was when it was first loaded, until the server restarts).
+bool pin_library() {
+  static bool pinned = false;
+  if (pinned) return true;
+  static const char anchor = 0;  // an address inside this library
+  Dl_info info;
+  if (dladdr(&anchor, &info) == 0 || info.dli_fname == nullptr) return false;
+  pinned = dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE) != nullptr;
+  return pinned;
+}
+
+// The watchdog is paused first, which waits a bounded time for a kill in flight: on 8.4
+// deinit runs under the component registry's write lock, which a kill session needs,
+// so the kill may be waiting for this very uninstall and waiting for it without a bound
+// would hang the server; see StatementWatchdog::pause().
+// A kill that has not returned by then does not fail the deinit. A deinit that fails
+// leaves the guard installed in name only: the server takes a component off its event
+// channels before it calls deinit and does not put it back when the unload fails (see
+// StatementWatchdog::abandon()), so MCP sessions would run unchecked under variables
+// that say the guard is on. The same call is the server's shutdown (mysql_dynamic_
+// loader_imp::deinit), where a failure is final and the process then exits with the
+// watchdog thread alive. Nothing here tells the two apart, and both get the same: the
+// library is pinned and the worker abandoned, so the uninstall goes through and the
+// thread ends by itself when its kill returns, having sent nothing.
+// If the library cannot be pinned the deinit does fail (the thread must not be left in
+// code the server is about to unmap); ~StatementWatchdog then covers the process exit.
+// A deinit that fails for another reason before the watchdog is stopped leaves it
+// running, so it is resumed.
 mysql_service_status_t mcp_guard_deinit() {
-  if (!statement_watchdog.pause()) return 1;
-  const mysql_service_status_t r = mcp_guard_deinit_paused();
-  if (r != 0) statement_watchdog.resume();
+  const bool quiet = statement_watchdog.pause();
+  if (!quiet) {
+    if (!pin_library()) return 1;
+    if (log_bi != nullptr)
+      LogEvent()
+          .type(LOG_TYPE_ERROR)
+          .prio(WARNING_LEVEL)
+          .errcode(kErLogPrintfMsg)
+          .subsys("mcp_guard")
+          .component("component: mcp_guard")
+          .message("mcp_guard: watchdog: a kill session did not return in time at uninstall "
+                   "or shutdown; its thread is left to finish (it sends no KILL) and "
+                   "component_mcp_guard.so stays mapped until the server exits");
+  }
+  const mysql_service_status_t r = mcp_guard_deinit_paused(quiet);
+  if (r != 0 && quiet) statement_watchdog.resume();
   return r;
 }
 
-mysql_service_status_t mcp_guard_deinit_paused() {
+mysql_service_status_t mcp_guard_deinit_paused(bool watchdog_quiet) {
   // Variables first: if one cannot be unregistered the library stays loaded (its update
   // callback is still referenced), so keep everything else, including the session marker
   // the event callbacks enforce with, in place and fail.
@@ -1706,7 +1669,10 @@ mysql_service_status_t mcp_guard_deinit_paused() {
       failed = true;
     else {
       session_slot = nullptr;
-      statement_watchdog.stop();
+      if (watchdog_quiet)
+        statement_watchdog.stop();
+      else
+        statement_watchdog.abandon();
     }
   }
   if (unregister_privileges()) failed = true;
