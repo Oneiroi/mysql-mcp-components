@@ -73,6 +73,22 @@ namespace mcp_guard {
 // statement is parsed) interrupts that statement, with the server's own "Query
 // execution was interrupted" error. It takes a KILL statement that executes for longer
 // than land_wait and returns within that one window.
+//
+// A ticket is not trusted to be removed. The server does not always report a statement's
+// end (none is raised when another audit consumer refuses the same start, nor on some
+// early returns), and the caller then drops the ticket only at the connection's next
+// statement: on a connection that sends none, the ticket stayed, and its connection was
+// sent a KILL QUERY every rekill interval for good (a kill session each time, and a KILL
+// that could meet the connection's next statement as it started). Two things end that:
+//   - The kill function may report that the connection is not running a statement at
+//     all (kIdle): the statement the ticket is for has then ended, whatever was
+//     reported, and the ticket is dropped without a KILL.
+//   - A ticket is dropped after Timing::max_kills KILLs that reached the server (kSent),
+//     and the dropped hook is called for it, once. Only kSent counts: a KILL the server
+//     refused (kDenied) stopped nothing and is the case that has to be tried again for
+//     as long as the statement runs (a statement inside a SQL SECURITY DEFINER routine
+//     at each attempt so far), and a kill session that could not be made (kRetry) has
+//     not tried at all.
 class StatementWatchdog {
  public:
   using Clock = std::chrono::steady_clock;
@@ -83,6 +99,8 @@ class StatementWatchdog {
     kDenied,     // the server refused this KILL (1095), which can be a passing state:
                  // keep the entry and try again at the re-kill interval
     kPermanent,  // this entry can never kill (logged): drop it, stop retrying
+    kIdle,       // the connection is running no statement: the ticket's statement has
+                 // ended without its end being reported. Drop the entry; no KILL was sent
     kCancelled   // the gate refused (the statement has ended, or the worker was
                  // abandoned): no KILL was sent
   };
@@ -104,6 +122,15 @@ class StatementWatchdog {
     std::chrono::milliseconds pause_wait{2000};
     // The destructor: for the worker to exit before the thread is given up.
     std::chrono::milliseconds exit_wait{1000};
+    // KILLs that reached the server (kSent) before a ticket is given up: 120, ten
+    // minutes of them at the rekill interval. The first KILL QUERY stops a statement
+    // that can be stopped at all; what is still registered after 120 is a statement
+    // that does not act on them, or a ticket whose statement is gone and whose
+    // connection could not be seen to be idle. The number is generous because giving
+    // up is final: a stored procedure whose statements each end quietly when killed
+    // (DO SLEEP) takes one KILL per statement and goes on, and past this number of
+    // them it runs unwatched.
+    unsigned max_kills = 120;
   };
 
  private:
@@ -113,6 +140,7 @@ class StatementWatchdog {
     bool busy = false;       // in the worker's current batch: only the worker erases it
     bool admitted = false;   // its KILL statement is executing (between admit and landed)
     bool cancelled = false;  // removed while busy: the worker erases it, and sends no KILL
+    unsigned kills = 0;      // KILLs that reached the server for it (kSent)
   };
 
   struct Shared;
@@ -151,6 +179,14 @@ class StatementWatchdog {
       s_->cv.notify_all();
     }
     uint64_t ticket() const { return ticket_; }
+    // Whether the statement is still registered, as admit() would find it, without
+    // admitting anything: for a kill function that is about to report kIdle and wants
+    // to know whether the end was really lost or has just been reported.
+    bool registered() const {
+      std::lock_guard<std::mutex> lock(s_->mutex);
+      auto it = s_->entries.find(ticket_);
+      return it != s_->entries.end() && !it->second.cancelled && !w_->abandoned;
+    }
 
    private:
     friend class StatementWatchdog;
@@ -161,11 +197,13 @@ class StatementWatchdog {
   };
 
   // Plain function pointers: thread_init and thread_end run on the worker around its
-  // loop (either may be null); kill runs on the worker with no lock held.
+  // loop (either may be null); kill runs on the worker with no lock held, and so does
+  // dropped (may be null), which is told of a ticket given up after Timing::max_kills.
   struct Hooks {
     void (*thread_init)() = nullptr;
     void (*thread_end)() = nullptr;
     KillResult (*kill)(const Target &, KillGate &) = nullptr;
+    void (*dropped)(const Target &) = nullptr;
   };
 
   explicit StatementWatchdog(Hooks hooks) : StatementWatchdog(hooks, Timing()) {}
@@ -402,10 +440,14 @@ class StatementWatchdog {
         const KillResult r = s->hooks.kill(target, gate);
         lock.lock();
         it = s->entries.find(ticket);
+        bool gave_up = false;
         if (it != s->entries.end()) {
           it->second.admitted = false;
-          if (it->second.cancelled || r == KillResult::kPermanent) {
+          if (it->second.cancelled || r == KillResult::kPermanent || r == KillResult::kIdle) {
             s->entries.erase(it);  // ended, or retrying cannot help (logged by the kill)
+          } else if (r == KillResult::kSent && ++it->second.kills >= s->timing.max_kills) {
+            s->entries.erase(it);  // see Timing::max_kills
+            gave_up = true;
           } else {
             // kCancelled without a cancelled entry is an abandoned worker's: the
             // statement still runs and is the next worker's to kill, at once.
@@ -417,6 +459,11 @@ class StatementWatchdog {
           }
         }
         s->cv.notify_all();
+        if (gave_up && s->hooks.dropped != nullptr) {
+          lock.unlock();
+          s->hooks.dropped(target);
+          lock.lock();
+        }
       }
       w->in_kill = false;
       s->cv.notify_all();

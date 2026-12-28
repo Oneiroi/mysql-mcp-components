@@ -943,13 +943,16 @@ int main() {
   // Three-part references with a non-allow-listed middle name are denied; an allow-listed
   // middle table name passes because pfs_table_allowed is checked on the token after '.'.
   expect_pfs("SELECT performance_schema.events_statements_current.SQL_TEXT FROM d1.t AS performance_schema", "d1", true, true);
-  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, true);  // allow-listed table
+  // An allow-listed table after the qualifier, and the alias itself has no "." after it:
+  // allowed since a performance_schema without a "." is refused in SHOW statements only.
+  expect_pfs("SELECT performance_schema.global_status.VARIABLE_NAME FROM d1.t AS performance_schema", "d1", true, false);
   expect_pfs("SELECT performance_schema.i FROM (d1.t AS performance_schema) x WHERE performance_schema.i > 0", "d1", true, true);
   // A COLUMN alias named performance_schema never exempts a following reference either;
   // the 2-part performance_schema.i reference is denied (MySQL itself rejects the query
   // because a column alias is not visible in WHERE).
   expect_pfs("SELECT 1 AS performance_schema FROM d1.t WHERE performance_schema.i = 1", "d1", true, true);
-  expect_pfs("SELECT 1 AS performance_schema FROM d1.t", "d1", true, true);
+  // The alias alone, with no "." after it, names nothing in the Performance Schema.
+  expect_pfs("SELECT 1 AS performance_schema FROM d1.t", "d1", true, false);
 
   // --- Multi-DELETE with a schema-qualified target (live-probed on 8.4.11) ------------------
   // MySQL 8.4.11 REJECTS a schema-qualified multi-DELETE target outright:
@@ -1928,7 +1931,11 @@ int main() {
     expect_p("select", "SELECT performance_schema.global_status.VARIABLE_NAME FROM performance_schema.global_status", "d1", true, false);
     expect_p("select", "SELECT * FROM performance_schema.mcp_tool_calls", "d1", true, false);
     expect_p("select", "WITH a AS (WITH b AS (SELECT 1) SELECT 1) SELECT * FROM a", "d1", true, false);
-    expect_p("select", "SELECT 'performance_schema.threads', \"performance_schema\"", "d1", true, true);  // ANSI reading
+    // Under ANSI_QUOTES the second literal is an identifier, with no "." after it: a
+    // column, refused in a SHOW statement only.
+    expect_p("select", "SELECT 'performance_schema.threads', \"performance_schema\"", "d1", true, false);
+    expect_p("show_tables", "SHOW TABLES WHERE \"performance_schema\" = 1", "d1", true, true);
+    expect_p("select", "SELECT 'x', \"performance_schema\".threads", "d1", true, true);  // ANSI reading
     expect_p("select", "SELECT 'performance_schema.threads'", "d1", true, false);
     expect_p("select", "SELECT * FROM performance_schema.threads", "d1", true, true);
     expect_p("select", "SELECT * FROM PERFORMANCE_SCHEMA . threads", "d1", true, true);
@@ -1940,7 +1947,7 @@ int main() {
     expect_p("show_fields", "SHOW COLUMNS FROM threads IN `performance_schema`", "d1", true, true);
     expect_p("show_tables", "SHOW TABLES FROM performance_schema", "d1", true, true);
     expect_p("show_table_status", "SHOW TABLE STATUS IN performance_schema", "d1", true, true);
-    expect_p("select", "SELECT performance_schema FROM d1.t", "d1", true, true);
+    expect_p("select", "SELECT performance_schema FROM d1.t", "d1", true, false);
     expect_p("select", "SELECT * FROM performance_schema.global_status, performance_schema.threads", "d1", true, true);
     expect_p("select", "SELECT @performance_schema, @@performance_schema", "d1", true, false);
   }
@@ -2003,6 +2010,107 @@ int main() {
       } else {
         std::printf("ok scan cost: %zu bytes, %zu readings, %ld ms\n", q->size(), r.facts.size(), ms);
       }
+    }
+  }
+
+
+  // ----- Seventh review of PR 19: a performance_schema without a "." ---------------------
+  {
+    const auto expect_p = [](const char *cmd, const char *sql, bool want) {
+      if (reads_pfs_history(cmd, sql, std::strlen(sql), "d1", true, 80411) != want) {
+        std::printf("FAIL bare pfs %-12s %-70s want %s\n", cmd, sql, want ? "deny" : "allow");
+        ++failures;
+      }
+    };
+    // The regression: the tool pack's search with an apostrophe in the pattern. The
+    // server writes the parameter as 'it\'s'; without backslash escapes that string ends
+    // at the backslash and the list of system schemas is read as code.
+    const char *search =
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE 'it\\'s' AND "
+        "TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')";
+    expect_p("select", search, false);
+    expect_p("select", "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA <> \"performance_schema\"", false);
+    {
+      // The same search has no "sys." in any reading either, and reads no file.
+      const Readings r = read_statement(search, std::strlen(search), 80411);
+      if (r.facts.size() != 2 || uses_sys_schema("select", search, std::strlen(search), r, "d1", true) ||
+          read_only_violation("select", search, std::strlen(search), r) != nullptr ||
+          hides_table_reads("select", r)) {
+        std::printf("FAIL tool pack search with an apostrophe: refused by another check\n");
+        ++failures;
+      }
+      // The broken reading is the one that has the identifier.
+      const Tokens broken = tokenize(search, std::strlen(search), false, false, 80411);
+      const PfsNames names = pfs_names(broken);
+      if (!names.bare || names.qualified || sys_schema_tokens(broken)) {
+        std::printf("FAIL tool pack search: the reading without backslash escapes\n");
+        ++failures;
+      }
+    }
+    // Still refused: the SHOW forms that take a schema name on its own, also when the
+    // name is an identifier in one reading only.
+    expect_p("show_tables", "SHOW TABLES FROM performance_schema", true);
+    expect_p("show_tables", "SHOW FULL TABLES IN `performance_schema` LIKE 'th%'", true);
+    expect_p("show_table_status", "SHOW TABLE STATUS FROM performance_schema", true);
+    expect_p("show_fields", "SHOW COLUMNS FROM threads FROM performance_schema", true);
+    expect_p("show_keys", "SHOW INDEX FROM threads IN performance_schema", true);
+    expect_p("show_triggers", "SHOW TRIGGERS FROM performance_schema", true);
+    expect_p("show_events", "SHOW EVENTS IN performance_schema", true);
+    expect_p("show_open_tables", "SHOW OPEN TABLES FROM performance_schema", true);
+    expect_p("show_create_db", "SHOW CREATE DATABASE performance_schema", true);
+    expect_p("show_create_db", "SHOW CREATE SCHEMA IF NOT EXISTS PERFORMANCE_SCHEMA", true);
+    expect_p("show_tables", "SHOW TABLES FROM \"performance_schema\"", true);  // ANSI reading
+    expect_p("show_tables", "SHOW TABLES FROM/**/performance_schema/**/", true);
+    expect_p("show_tables", "SHOW TABLES WHERE 'it\\'s' AND 'performance_schema' <> ''", true);  // over-blocked
+    expect_p("show_tables", "SHOW TABLES FROM d1 LIKE 'performance_schema'", false);
+    expect_p("show_fields", "SHOW COLUMNS FROM performance_schema.global_status", false);
+    expect_p("show_fields", "SHOW COLUMNS FROM performance_schema.threads", true);
+    // Still refused in every statement: the qualified name outside the allow-list, also
+    // when only the reading without backslash escapes (or with ANSI quotes) has it.
+    for (const char *cmd : {"select", "show_tables", "do", "set_option", "call", "ha_open", "check",
+                            "create_table", "update", "prepare", "explain_other"}) {
+      expect_p(cmd, "SELECT * FROM performance_schema.threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema . threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema/**/./**/threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema.`threads`", true);
+      expect_p(cmd, "SELECT performance_schema.* FROM d1.t", true);
+      expect_p(cmd, "SELECT performance_schema.", true);
+      expect_p(cmd, "SELECT 'it\\'s', x FROM performance_schema.threads -- '", true);
+      expect_p(cmd, "SELECT 'it\\'s', ' FROM performance_schema.threads -- '", true);
+      expect_p(cmd, "SELECT \"x\", \" FROM performance_schema.threads -- \"", false);  // a string in every reading...
+      expect_p(cmd, "SELECT \"x\\\", \" FROM performance_schema.threads -- \"", true);  // ...but not here
+      expect_p(cmd, "SELECT * FROM \"performance_schema\".\"threads\"", true);
+      expect_p(cmd, "SELECT * FROM performance_schema /*!999999 x */ .threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema /*M! x */ . threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema -- x\n.threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema 1.e.threads", true);
+      expect_p(cmd, "SELECT * FROM performance_schema.global_status, performance_schema, performance_schema.threads", true);
+    }
+    // What a bare name is, outside SHOW: a table, column or alias of the current schema.
+    expect_p("select", "SELECT * FROM performance_schema", false);
+    expect_p("select", "SELECT performance_schema, t.i FROM d1.t AS t", false);
+    expect_p("select", "SELECT * FROM d1.t AS performance_schema WHERE performance_schema.i = 1", true);  // qualified: over-blocked
+    expect_p("ha_open", "HANDLER performance_schema OPEN", false);
+    expect_p("ha_open", "HANDLER performance_schema.threads OPEN", true);
+    // A PREPARE as the server shows it: its own text with the statement name in utf8,
+    // reported as "binary". The component reads it as utf8; under the rule for binary
+    // (bytes 0x00-0x7E only) a non-ASCII statement name was refused.
+    {
+      const char *q = "PREPARE caf\xc3\xa9 FROM ...";
+      const size_t n = std::strlen(q);
+      if (!event_hides_client_charset("prepare", "binary", q, n) ||
+          charset_text_scan_unsafe("utf8mb3", q, n) || client_charset_refused("utf8mb3", q, n) ||
+          read_only_violation("prepare", q, n, 80411, "utf8mb3") != nullptr ||
+          read_only_violation("prepare", q, n, 80411, "binary") == nullptr) {
+        std::printf("FAIL rewritten PREPARE with a non-ASCII statement name\n");
+        ++failures;
+      }
+    }
+    if (!takes_bare_schema_name("show_tables") || !takes_bare_schema_name("show_create_db") ||
+        takes_bare_schema_name("select") || takes_bare_schema_name("show") ||
+        takes_bare_schema_name("")) {
+      std::printf("FAIL takes_bare_schema_name\n");
+      ++failures;
     }
   }
 

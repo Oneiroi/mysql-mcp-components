@@ -189,6 +189,21 @@ expect "mcp: an allow-listed table by its qualified name" "$(mcp "USE d1; SELECT
 expect "mcp: a WITH nested in a CTE body, elsewhere" "$(mcp "USE d1; WITH a AS (WITH b AS (SELECT 1 AS n) SELECT n FROM b) SELECT n FROM a")" "^1$"
 denied "mcp: SHOW COLUMNS with performance_schema as the schema operand" "$(mcp "USE d1; SHOW COLUMNS FROM threads FROM performance_schema")" "mcp.deny_system_schemas"
 denied "mcp: SHOW TABLES FROM performance_schema" "$(mcp "USE d1; SHOW TABLES FROM performance_schema")" "mcp.deny_system_schemas"
+# A performance_schema with no "." after it is refused in SHOW statements only: in any
+# other statement it is a table, column or alias of that name. The literal
+# 'performance_schema' is that identifier in a reading whose strings end elsewhere than
+# the server's: the tool pack's search over every database runs ... LIKE 'it\'s' AND
+# TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema', ...), which was refused
+# for every pattern with an apostrophe. The qualified name outside the allow-list stays
+# refused in every statement and in every reading.
+expect "mcp: tool pack search_tables, every database, an apostrophe in the pattern" "$(mcp "CALL mysql_mcp.search_tables('it''s%', NULL, 5); SELECT 'done'")" "^done$"
+expect "mcp: tool pack search_columns, every database, an apostrophe in the pattern" "$(mcp "CALL mysql_mcp.search_columns('it''s%', NULL, 5); SELECT 'done'")" "^done$"
+expect "mcp: 'performance_schema' in a list after a backslash-escaped apostrophe" "$(mcp "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME LIKE 'it\\'s' AND TABLE_SCHEMA NOT IN ('performance_schema')")" "^0$"
+expect "mcp: an alias called performance_schema" "$(mcp "USE d1; SELECT 1 AS performance_schema")" "^1$"
+denied "mcp: a qualified PFS table that only the NO_BACKSLASH_ESCAPES reading sees" "$(mcp "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT '\\', COUNT(*) FROM performance_schema.threads -- '")" "mcp.deny_system_schemas"
+# EXPLAIN ... FOR SCHEMA names a schema on its own too. The server makes it the current
+# schema before it raises the statement's event, so the current-schema rule refuses it.
+denied "mcp: EXPLAIN FOR SCHEMA performance_schema" "$(mcp "USE d1; EXPLAIN FOR SCHEMA performance_schema SELECT * FROM threads")" "mcp.deny_system_schemas"
 # Statements above the scan's size cap (1 MiB) are refused while a text check is in effect.
 expect "mcp: a statement just under the size cap runs" "$( { printf 'SELECT 1 /*'; head -c 1048000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password")" "^1$"
 denied "mcp: a statement over the size cap is refused" "$( { printf 'SELECT 1 /*'; head -c 1100000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password" | cut -c1-300)" "mcp.read_only"
@@ -300,6 +315,14 @@ denied "mcp: after a non-utf8 charset, a non-ASCII parameter value in prepared t
 expect "mcp: after a non-utf8 charset, pure-ASCII prepared statements still run" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; PREPARE s FROM 'SELECT 7'; EXECUTE s")" "^7$"
 expect "mcp: after a non-utf8 charset, a direct non-ASCII statement under utf8mb4 still runs" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; SELECT CHAR_LENGTH('$u_e')")" "^1$"
 expect "mcp: a utf8mb4-only session keeps non-ASCII prepared text and parameter values" "$(mcpu "SET @v = '$u_e'; PREPARE s FROM 'SELECT CHAR_LENGTH(?), CHAR_LENGTH(''$u_e$u_e'')'; EXECUTE s USING @v")" "^1[[:space:]]2$"
+# The server shows a PREPARE as its own rewrite, "PREPARE <name> FROM ...", and reports the
+# charset "binary" for it: a statement name with a non-ASCII character was refused under
+# the rule for binary (bytes 0x00-0x7E only), for a utf8mb4 client. Another charset's
+# client is still refused, at the statements that show its charset.
+expect "mcp: PREPARE and EXECUTE with a non-ASCII statement name (utf8mb4)" "$(mcpu "PREPARE caf$u_e FROM 'SELECT 41 + 1'; EXECUTE caf$u_e")" "^42$"
+# (0xE9 is that name in latin1; on stdin, as docker exec replaces a lone high byte in an argument.)
+denied "mcp: a latin1 client's PREPARE and EXECUTE of such a name is refused" "$(printf 'SET NAMES latin1; PREPARE caf\351 FROM \047SELECT 41 + 1\047; EXECUTE caf\351;\n' | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.read_only"
+denied "mcp: after another charset, a non-ASCII statement name is refused at PREPARE" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; PREPARE caf$u_e FROM 'SELECT 41 + 1'")" "mcp.read_only"
 # The binary protocol: COM_STMT_PREPARE raises no statement event at all, COM_STMT_EXECUTE one
 # with the stored text. The mysql client cannot send them, so Python's connector does.
 # Prints the error number of the gbk-prepared statement's execution (1290 expected; "ran"
@@ -687,6 +710,39 @@ nested_out=$(mcp "CALL mysql_mcp.zz_guard_test_slow()")
 took=$(($(date +%s) - start))
 if [ "$took" -le 2 ] && printf '%s' "$nested_out" | grep -Eq '^ERROR (1317|3024) '; then ok "mcp: EXECUTEs inside a CALL do not restart its deadline (stopped in ${took}s)"; else bad "mcp: EXECUTEs inside a CALL do not restart its deadline" "took ${took}s, out='$nested_out'"; fi
 sql "DROP PROCEDURE mysql_mcp.zz_guard_test_slow" >/dev/null
+# --- an EXECUTE whose prepared statement the server runs twice keeps the CALL watched ---------
+# After a table it uses has changed, the first execution of a prepared statement ends with
+# ER_NEED_REPREPARE and the server runs it again inside the same EXECUTE: a second
+# top-level start in the open CALL. Taken for a new client statement, it dropped the CALL's
+# ticket, and the rest of the CALL (here a 6 s SELECT) ran past the 1 s floor. ONE
+# connection: PREPARE and a first EXECUTE, the table is altered by root, then the CALL,
+# whose EXECUTE is the one that is run twice (Com_stmt_reprepare counts it).
+out=$(sql "CREATE TABLE d1.rp (i INT)")
+out="$out$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_rerun() SQL SECURITY INVOKER BEGIN EXECUTE zz_rp; SELECT COUNT(*) INTO @zz_n FROM d1.t WHERE SLEEP(6) = 0; END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
+expect "re-executed EXECUTE fixture" "$out" "^$"
+rr_dir=$(mktemp -d)
+mkfifo "$rr_dir/in"
+docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$rr_dir/in" >"$rr_dir/out" 2>&1 &
+rr=$!
+exec 4>"$rr_dir/in"
+printf "PREPARE zz_rp FROM 'SELECT COUNT(*) INTO @zz_m FROM d1.rp';\nEXECUTE zz_rp;\nSELECT 'prepared';\n" >&4
+for _ in $(seq 1 50); do grep -q '^prepared$' "$rr_dir/out" && break; sleep 0.2; done
+rr_before=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+sql "ALTER TABLE d1.rp ADD COLUMN j INT" >/dev/null
+start=$(date +%s)
+printf "CALL mysql_mcp.zz_guard_test_rerun();\nSELECT 'end';\n" >&4
+exec 4>&-
+wait "$rr"
+took=$(($(date +%s) - start))
+rr_after=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+if [ "$took" -le 3 ] && [ "$rr_after" -gt "$rr_before" ] 2>/dev/null && grep -Eq '^ERROR (1317|3024) ' "$rr_dir/out" && grep -q '^end$' "$rr_dir/out"; then
+	ok "mcp: a CALL whose EXECUTE is run twice (reprepare) is still stopped at the floor (${took}s)"
+else
+	bad "mcp: a CALL whose EXECUTE is run twice (reprepare) is still stopped at the floor" "took ${took}s, Com_stmt_reprepare $rr_before -> $rr_after, out: $(tr '\n' ' ' <"$rr_dir/out" | head -c 200)"
+fi
+rm -rf "$rr_dir"
+sql "DROP PROCEDURE mysql_mcp.zz_guard_test_rerun; DROP TABLE d1.rp" >/dev/null
 # --- a statement start whose end never comes must not orphan the ticket (test-only hook) ------
 # The server raises no STATUS_END for an accepted start when another audit consumer refuses
 # the same start event, nor on some early returns. The guard then held nesting at 1 and
@@ -729,6 +785,46 @@ if has_test_hook test_drop_statement_end; then
 	rm -rf "$orph_dir"
 else
 	skip "lost statement end (3 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
+fi
+# --- ... and the connection then sends nothing: its ticket must not go on killing it ------------
+# The next statement of the connection drops the stale ticket, but an idle connection has
+# none: the watchdog opened a kill session and sent KILL QUERY at it every 5 s for good
+# (at 1 s, 6 s and 11 s here), and one of those could meet the connection's next statement
+# as it started. The kill session now looks first: a connection that runs no statement
+# gets no KILL and loses the ticket. mcp.watchdog_kills counts the KILLs sent.
+if has_test_hook test_drop_statement_end; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	idle_dir=$(mktemp -d)
+	mkfifo "$idle_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$idle_dir/in" >"$idle_dir/out" 2>&1 &
+	idle=$!
+	exec 4>"$idle_dir/in"
+	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	kills_before=$(kills)
+	printf "SELECT 'orphaned';\n" >&4
+	for _ in $(seq 1 50); do grep -q '^orphaned$' "$idle_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	sleep 12
+	kills_idle=$(kills)
+	if grep -q '^orphaned$' "$idle_dir/out" && [ -n "$kills_before" ] && [ "$kills_idle" = "$kills_before" ]; then
+		ok "lost statement end, idle connection: no KILL QUERY is sent at it in 12 s"
+	else
+		bad "lost statement end, idle connection: no KILL QUERY is sent at it in 12 s" "mcp.watchdog_kills $kills_before -> $kills_idle"
+	fi
+	start=$(date +%s)
+	printf "DO SLEEP(4);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$idle"
+	took=$(($(date +%s) - start))
+	kills_after=$(kills)
+	if [ "$took" -le 2 ] && [ "$kills_after" = "$((kills_idle + 1))" ] && grep -q '^end$' "$idle_dir/out"; then
+		ok "lost statement end, idle connection: its next statement is watched, and stopped by one KILL (${took}s)"
+	else
+		bad "lost statement end, idle connection: its next statement is watched, and stopped by one KILL" "DO SLEEP(4) took ${took}s, mcp.watchdog_kills $kills_idle -> $kills_after"
+	fi
+	rm -rf "$idle_dir"
+else
+	skip "lost statement end, idle connection (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
 fi
 # --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
 # 20 sessions each start DO SLEEP(90) under a raised 8 s floor. A startup barrier first
@@ -1035,6 +1131,7 @@ expect "status: statements_denied counted" "$status" "mcp.statements_denied	[1-9
 expect "status: table_access_denied counted" "$status" "mcp.table_access_denied	[1-9]"
 expect "status: statements_total counted" "$status" "mcp.statements_total	[1-9]"
 expect "status: no MCP session left" "$status" "mcp.sessions_connected	0"
+expect "status: watchdog_kills counted" "$status" "mcp.watchdog_kills	[1-9]"
 
 # --- persistence and restart -----------------------------------------------------------------------
 sql "SET PERSIST mcp.allowed_schemas = 'd1'" >/dev/null

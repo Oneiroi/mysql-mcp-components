@@ -88,6 +88,7 @@ CREATE TABLE CaseDB.Orders (
   CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES CaseDB.Users(id) ON DELETE CASCADE ON UPDATE SET NULL
 );
 CREATE TABLE `CaseDB`.`we``ird` (`col``q` INT, KEY `ix``q` (`col``q`));
+CREATE TABLE `CaseDB`.`it's` (`o'col` INT);
 CREATE TABLE CaseDB.Parts (id INT, d DATE)
   PARTITION BY RANGE (YEAR(d)) (PARTITION p2024 VALUES LESS THAN (2025), PARTITION pmax VALUES LESS THAN MAXVALUE);
 INSERT INTO CaseDB.Users (name, email) VALUES ('ann','a@x'), ('bob','b@x'), ('cy','c@x');
@@ -198,7 +199,9 @@ for who in root mcp; do
 	FK="SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME, (SELECT UPDATE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS rc WHERE rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME) as on_update, (SELECT DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS rc WHERE rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME) as on_delete FROM information_schema.KEY_COLUMN_USAGE kcu WHERE CONSTRAINT_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL"
 	same "foreign_keys all" $who "CALL mysql_mcp.foreign_keys('CaseDB', NULL)" "$FK ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION" CaseDB
 	same "foreign_keys Orders" $who "CALL mysql_mcp.foreign_keys('CaseDB', 'Orders')" "$FK AND TABLE_NAME = ? ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION" CaseDB Orders
-	for pat in '%user%' 'USERS' '%'; do
+	# An apostrophe in the pattern: the server writes the parameter into the statement text
+	# it shows audit consumers as 'it\'s%', which component_mcp_guard must not misread.
+	for pat in '%user%' 'USERS' '%' "it's%" "%'%"; do
 		same "search_tables $pat in CaseDB" $who "CALL mysql_mcp.search_tables($(sqlstr "$pat"), 'CaseDB', 50)" \
 			"SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE ? AND TABLE_SCHEMA = ? ORDER BY TABLE_SCHEMA, CAST(TABLE_SCHEMA AS BINARY), TABLE_NAME, CAST(TABLE_NAME AS BINARY) LIMIT ?" "$pat" CaseDB 50
 		same "search_tables $pat everywhere" $who "CALL mysql_mcp.search_tables($(sqlstr "$pat"), NULL, 3)" \

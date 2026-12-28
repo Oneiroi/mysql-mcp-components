@@ -464,12 +464,18 @@ struct TimeLimitSets {
   bool raises(unsigned long long floor) const { return unbounded || max > floor; }
 };
 
+// How the identifier performance_schema appears in one reading (see pfs_names).
+struct PfsNames {
+  bool qualified = false;  // as the qualifier of something not on the allow-list
+  bool bare = false;       // with no "." after it
+};
+
 struct ReadingFacts {
   bool reads_file_writes_or_locks = false;
   bool sets_global = false;
   bool calls_into_tool_pack = false;
   bool has_subquery = false;
-  bool pfs = false;         // pfs_tokens
+  PfsNames pfs;             // pfs_names
   bool sys_schema = false;  // sys_schema_tokens
   TimeLimitSets time_limit_sets;
 };
@@ -1066,24 +1072,63 @@ inline bool identifier_is(const Token &t, std::string_view name) {
 //     it before every USE). An unqualified name reaches a Performance Schema table only
 //     through the current schema, and the server binds it when the statement is parsed
 //     (a prepared statement's names at PREPARE), which is when this check runs.
-//   - Elsewhere, the identifier performance_schema may appear only as the qualifier of
-//     an allow-listed table: performance_schema "." <name on pfs_table_allowed>. Every
-//     other appearance is refused, whatever it names there: another table, ".*", the
-//     schema argument of SHOW ... FROM performance_schema, a column or alias that
-//     happens to be called performance_schema. Text inside string literals is not an
-//     identifier and does not count.
-// Both parts fail closed, and over-block on purpose.
-inline bool pfs_tokens(const Tokens &t) {
+//   - Elsewhere, the identifier performance_schema is looked for in every reading
+//     (pfs_names), and the statement is refused when any reading has it
+//       (a) followed by "." and anything but a name on pfs_table_allowed, in every
+//           statement: another table, ".*", a routine, a column of a table aliased
+//           performance_schema; or
+//       (b) with no "." after it, in a SHOW statement (sql_command "show_...", see
+//           takes_bare_schema_name). SHOW is where the grammar takes a schema name on
+//           its own (sql_yacc.yy opt_db and SHOW CREATE DATABASE): SHOW TABLES / TABLE
+//           STATUS / TRIGGERS / EVENTS / OPEN TABLES FROM performance_schema, SHOW
+//           COLUMNS / INDEX FROM t FROM performance_schema, SHOW CREATE DATABASE
+//           performance_schema.
+//     In any other statement a performance_schema without a "." is a table, column or
+//     alias of that name and reads nothing from the Performance Schema: with another
+//     current schema a table there is reached only by its qualified name, which is (a).
+//     It is allowed, because the literal 'performance_schema' becomes exactly that
+//     identifier in a reading whose strings end elsewhere than the server's did: the
+//     tool pack's search runs ... LIKE 'it\'s' AND TABLE_SCHEMA NOT IN
+//     ('information_schema', 'performance_schema', ...), and without backslash escapes
+//     the first string ends at the backslash and the list is read as code. Refusing (b)
+//     everywhere refused every such search for a pattern with an apostrophe.
+//     The other places a statement names a schema without a table do not come here with
+//     another current schema in effect: USE is refused from the next statement on (first
+//     part), and EXPLAIN ... FOR SCHEMA performance_schema makes it the current schema
+//     before the statement's event is raised (sql_parse.cc mysql_execute_command,
+//     mysql_opt_change_db; checked live on 8.4.11 and 26.10.0, for the name as an
+//     identifier and as a string), so the first part refuses it. CREATE / ALTER / DROP
+//     DATABASE read nothing.
+//     Text inside string literals is not an identifier and does not count.
+// Both parts fail closed. (a) and (b) are decided per reading and never require the
+// name to be an identifier in every reading: the text is the client's, and it could
+// hide a real identifier from one of them.
+// What (a) depends on, now that (b) no longer backs it up outside SHOW: that between
+// performance_schema and its "." the tokenizer yields no token where the server's lexer
+// yields none (comments, a version-skipped /*!NNNNN */ body, the dropped literal "1.e").
+// A caller that passes server_version 0 keeps every executable comment's body as code,
+// so for it "performance_schema /*!999999 x */ .threads" is not qualified; the
+// component always passes the running server's version (it refuses to load without).
+inline PfsNames pfs_names(const Tokens &t) {
+  PfsNames names;
   for (size_t i = 0; i < t.size(); ++i) {
     if (!identifier_is(t[i], "performance_schema")) continue;
-    const bool allowed = i + 2 < t.size() && t[i + 1].kind == Token::kPunct &&
-                         t[i + 1].text == "." &&
+    if (!(i + 1 < t.size() && t[i + 1].kind == Token::kPunct && t[i + 1].text == ".")) {
+      names.bare = true;
+      continue;
+    }
+    const bool allowed = i + 2 < t.size() &&
                          (t[i + 2].kind == Token::kWord || t[i + 2].kind == Token::kQuotedIdent) &&
                          pfs_table_allowed(t[i + 2].text);
-    if (!allowed) return true;
+    if (!allowed) names.qualified = true;
   }
-  return false;
+  return names;
 }
+
+// The statements whose grammar takes a schema name without a table after it, as an
+// identifier: the SHOW statements (every SHOW has a sql_command that starts with
+// "show_", on 8.4 through 26.10; read_only_command goes by the same prefix).
+inline bool takes_bare_schema_name(std::string_view cmd) { return cmd.substr(0, 5) == "show_"; }
 
 // Parses a running server version string like "8.4.11" or "26.10.0" (optional
 // non-digit suffix such as "-debug" or "-commercial" allowed after patch) into the
@@ -1128,8 +1173,9 @@ inline bool reads_pfs_history(std::string_view cmd, const char *query, size_t le
   if (current_schema_refuses("performance_schema", cmd, query, len, current_schema, schema_known))
     return true;
   if (cmd == "change_db") return false;  // USE performance_schema: refused from then on
+  const bool bare_counts = takes_bare_schema_name(cmd);
   for (const ReadingFacts &f : readings.facts)
-    if (f.pfs) return true;
+    if (f.pfs.qualified || (bare_counts && f.pfs.bare)) return true;
   return false;
 }
 
@@ -1178,7 +1224,7 @@ inline Readings read_statement(const char *query, size_t len, unsigned long serv
       f.sets_global = set_is_global(t);
       f.calls_into_tool_pack = call_into_tool_pack(t);
       f.has_subquery = has_subquery(t);
-      f.pfs = pfs_tokens(t);
+      f.pfs = pfs_names(t);
       f.sys_schema = sys_schema_tokens(t);
       f.time_limit_sets = time_limit_sets(t);
       r.facts.push_back(f);
